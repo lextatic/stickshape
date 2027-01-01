@@ -1,0 +1,60 @@
+namespace stickshape.game
+
+/// Rocket League as Linux names its process under Proton, which cuts names to 15 letters. The Steam
+/// and Epic versions share it.
+pub const ROCKET_LEAGUE: str = "RocketLeague.ex"
+
+priv fn comm(pid: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("/proc/$pid/comm") ?? "").trim() }
+
+priv fn named(pid: str, name: str) -> bool needs { std.sys.Fs } { comm(pid) == name }
+
+pub fn pids() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for entry in (std.sys.Fs.list("/proc") ?? []) {
+        let first = if entry.name.is_empty() { 0 } else { entry.name.byte(0) }
+        if first >= 48 && first <= 57 { out.push(entry.name.clone()) }
+    }
+    out
+}
+
+/// How many looks a process gets, two seconds apart. Some games only take their final name after
+/// loading for a while.
+priv const LOOKS: u64 = 30
+
+pub struct Seen { looks: Map<str, u64> }
+
+pub fn Seen.new() -> Seen { Seen { looks: Map.new<str, u64>() } }
+
+pub fn find(games: Vec<str>, mut seen: Seen) -> Option<(str, str)> needs { std.sys.Fs } {
+    if games.len() == 0 { return .None }
+    let next = Map.new<str, u64>()
+    for pid in pids() {
+        let looks = seen.looks.get(pid) ?? 0
+        if looks < LOOKS {
+            let name = comm(pid)
+            if games.contains(name) { return .Some((pid.clone(), name)) }
+        }
+        next.insert(pid.clone(), if looks < LOOKS { looks + 1 } else { looks })
+    }
+    seen.looks = next
+    .None
+}
+
+pub fn watch(live: stickshape.pump.Live, state: std.sync.Mutex<stickshape.pump.State>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let pid = ""
+    let name = ""
+    let seen = Seen.new()
+    let before: Vec<str> = []
+    while true {
+        let games = state.with { mut s => s.settings.games() }
+        if games != before { seen = Seen.new(); before = games.clone() }
+        if pid.is_empty() || !games.contains(name) || !named(pid, name) {
+            pid = ""
+            name = ""
+            if find(games, mut seen) is .Some(found) { let (p, n) = move found; pid = p; name = n }
+            let now = name.clone()
+            state.with { mut s => if s.playing != now { s.playing = now; s.retune(live) } }
+        }
+        std.tasks.sleep(std.time.seconds(2)) catch { _ => return }
+    }
+}

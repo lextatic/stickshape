@@ -1,0 +1,10 @@
+Package {
+    name: "stickshape_app"
+    version: "0.1.0"
+    entry: "stickshape_app.main"
+    deps: [Dep { name: "stickshape", source: .Path { path: ".." } }]
+    ffi: Ffi {
+        symbols: ["SDL_*", "TTF_*"]
+        linux: Link { libs: ["SDL3", "SDL3_ttf"], ld_flags: ["-Lvendor/lib"] }
+    }
+}

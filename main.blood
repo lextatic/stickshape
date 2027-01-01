@@ -1,0 +1,91 @@
+namespace stickshape
+
+priv const HELP: str = "stickshape: shape your PlayStation controller's sticks\n\n  stickshape run      start it; open the Stickshape app to change settings\n  stickshape list     show the controllers it can use\n  stickshape hidden   check whether games can still see the real controller\n\nOptions for run:\n  --device PATH   use this input device instead of finding one\n  --settings FILE use this settings file\n  --test-pad      give the virtual controller a test ID\n"
+
+priv struct Args { command: str, device: str, settings: str, test_pad: bool }
+
+priv fn read_args(list: Vec<str>) -> Option<Args> {
+    let a = Args { command: "run", device: "", settings: "", test_pad: false }
+    let i: u64 = 0
+    while i < list.len() {
+        let word = list[i].clone()
+        let next = if i + 1 < list.len() { list[i + 1].clone() } else { "" }
+        if word == "--test-pad" {
+            a.test_pad = true
+        } else if word == "--device" || word == "--settings" {
+            if next.is_empty() { return .None }
+            if word == "--device" { a.device = next } else { a.settings = next }
+            i = i + 1
+        } else if i == 0 && (word == "run" || word == "list" || word == "hidden") {
+            a.command = word
+        } else {
+            return .None
+        }
+        i = i + 1
+    }
+    .Some(a)
+}
+
+priv fn load(path: str) -> stickshape.settings.Settings needs { std.sys.Fs, std.sys.Stdio } {
+    if !(std.sys.Fs.exists(path) ?? false) { return stickshape.settings.Settings.default() }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if stickshape.settings.read(text) is .Some(s) { return s }
+    std.sys.Stdio.eprintln("$path can't be read as settings, so starting from the defaults")
+    stickshape.settings.Settings.default()
+}
+
+priv fn run(a: Args, file: str) -> u8
+    needs { stickshape.device.Sys, std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+{
+    let door = match (try stickshape.link.listen(file)) {
+        .Ok(d) => move d,
+        .Err(e) => { std.sys.Stdio.eprintln("the app can't connect (${e.kind})"); return 1 }
+    }
+    let .Some(listener) = move door else {
+        std.sys.Stdio.eprintln("stickshape is already running")
+        return 1
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let live = stickshape.pump.Live.new()
+    let state = std.sync.Mutex.new<stickshape.pump.State>(stickshape.pump.State.new(load(file)))
+    state.with { mut s => s.retune(live) }
+    scope {
+        let app = fork { stickshape.link.serve(listener, live, state, file) }
+        let watcher = fork { stickshape.game.watch(live, state) }
+        match (try stickshape.pump.run(live, state, a.device, a.test_pad)) {
+            .Ok(_) => {}
+            .Err(e) => std.sys.Stdio.eprintln("can't create the virtual controller: ${e.message()}")
+        }
+        app.cancel()
+        watcher.cancel()
+    }
+    let _ = std.sync.Mutex.into_inner(move state)
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, stickshape.device.Sys, std.tasks.PoolTasks } {
+        let .Some(a) = read_args(std.os.args()) else {
+            std.sys.Stdio.eprintln(HELP)
+            return 2
+        }
+        if a.command == "list" {
+            let pads = stickshape.device.find_pads()
+            if pads.len() == 0 {
+                let there = stickshape.hidden.doors().len() > 0
+                std.sys.Stdio.eprintln(if there {
+                    "a controller is plugged in, but it's hidden; only the background service can use it"
+                } else {
+                    "no supported controller found"
+                })
+                return 1
+            }
+            for p in pads { std.sys.Stdio.eprintln("${p.path}  ${p.name}") }
+            return 0
+        }
+        if a.command == "hidden" { return stickshape.hidden.report() }
+        let home = std.sys.Env.var("HOME") ?? "."
+        let file = if a.settings.is_empty() { "$home/.config/stickshape/settings.json" } else { a.settings.clone() }
+        run(a, file)
+    }
+}

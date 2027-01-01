@@ -1,0 +1,112 @@
+namespace stickshape_app.picture
+
+priv const ONE: f64 = 0.17
+priv const BOTH: f64 = 0.08
+priv const STEP: f64 = 0.02
+priv const FINE: u64 = 4
+
+priv fn shade(s: stickshape.engine.Stick, x: f64, y: f64) -> f64 {
+    if x * x + y * y > 1.0 { return 0.0 }
+    let g = s.gated(x, y)
+    ONE * (g.held_a + g.held_b) + BOTH * g.held_a * g.held_b
+}
+
+/// `n` by `n` pixels covering -1..1 both ways, four bytes each: `tint`, then how solid it is.
+///
+/// Every pixel is worked out once. Those on an edge are then worked out at 16 points and averaged,
+/// which is what makes the edges smooth.
+pub fn draw(s: stickshape.engine.Stick, n: u64, tint: u32, strength: f64) -> Vec<u8> {
+    let size = n.to_f64()
+    let rough: Vec<f64> = []
+    for row in 0..n {
+        let y = (row.to_f64() + 0.5) / size * 2.0 - 1.0
+        for col in 0..n { rough.push(shade(s, (col.to_f64() + 0.5) / size * 2.0 - 1.0, y)) }
+    }
+    let out: Vec<u8> = []
+    let r = ((tint >> 16) & 255).to_u8()
+    let g = ((tint >> 8) & 255).to_u8()
+    let b = (tint & 255).to_u8()
+    for row in 0..n {
+        for col in 0..n {
+            let i = row * n + col
+            let v = rough[i]
+            let low = v
+            let high = v
+            // The corners count too, so that thin diagonal edges aren't missed.
+            for dy in 0..3u64 { for dx in 0..3u64 {
+                if row + dy < 1 || col + dx < 1 || row + dy > n || col + dx > n { continue }
+                let near = rough[(row + dy - 1) * n + col + dx - 1]
+                low = std.f64.min(low, near)
+                high = std.f64.max(high, near)
+            } }
+            if high - low > STEP {
+                v = 0.0
+                for a in 0..FINE { for c in 0..FINE {
+                    let x = (col.to_f64() + (c.to_f64() + 0.5) / FINE.to_f64()) / size * 2.0 - 1.0
+                    let y = (row.to_f64() + (a.to_f64() + 0.5) / FINE.to_f64()) / size * 2.0 - 1.0
+                    v = v + shade(s, x, y)
+                } }
+                v = v / (FINE * FINE).to_f64()
+            }
+            out.push(r)
+            out.push(g)
+            out.push(b)
+            out.push(std.f64.round(std.f64.clamp(v * strength, 0.0, 1.0) * 255.0).to_u8())
+        }
+    }
+    out
+}
+
+pub fn outline(s: stickshape.engine.Stick) -> Vec<stickshape_app.paint.Pt> {
+    let free = s.unheld()
+    let out: Vec<stickshape_app.paint.Pt> = []
+    for i in 0..720u64 {
+        // Corners can be exactly on a diagonal, so look just before and just after it.
+        let sides: Vec<f64> = if i % 90 == 0 { [-0.000001f64, 0.000001] } else { [0.0f64] }
+        for side in sides {
+            let a = i.to_f64() * 3.141592653589793 / 360.0 + side
+            let o = free.apply(std.f64.cos(a) * s.range, std.f64.sin(a) * s.range)
+            out.push(stickshape_app.paint.Pt { x: o.x, y: o.y })
+        }
+    }
+    out
+}
+
+test "the outline is the same on all four sides" {
+    for shape in [stickshape.engine.Outer.Hybrid, stickshape.engine.Outer.Square] {
+        let low_x = 0.0
+        let high_x = 0.0
+        for p in outline(stickshape.engine.Stick { outer: shape }) {
+            if p.y > 0.999 { low_x = std.f64.min(low_x, p.x); high_x = std.f64.max(high_x, p.x) }
+        }
+        assert high_x > 0.9999 && low_x < -0.9999
+    }
+}
+
+test "edges are smooth: where the shading stops, it passes through in-between values" {
+    let s = stickshape.engine.Stick { center: .None, edge_x: 0.3, edge_down: 0.2 }
+    let n: u64 = 200
+    let pic = draw(s, n, 0xffffff, 1.0)
+    assert pic.len() == n * n * 4
+    let full = std.f64.round(ONE * 255.0).to_u8()
+    let between: u64 = 0
+    let solid: u64 = 0
+    for i in 0..n * n {
+        let a = pic[i * 4 + 3]
+        assert a <= full
+        if a == full { solid = solid + 1 } else if a > 0 { between = between + 1 }
+    }
+    assert solid > 4000 && between > 300 && between < 1500
+    let shades: Vec<u8> = []
+    for col in 120..190u64 { for row in 101..150u64 {
+        let v = pic[(row * n + col) * 4 + 3]
+        if v > 0 && v < full && !shades.contains(v) { shades.push(v) }
+    } }
+    assert shades.len() >= 8
+}
+
+test "the middle is darkest and outside the circle is empty" {
+    let pic = draw(stickshape.engine.Stick { center_size: 0.2 }, 101, 0x102030, 1.0)
+    assert pic[0] == 0x10 && pic[1] == 0x20 && pic[2] == 0x30 && pic[3] == 0
+    assert pic[(50 * 101 + 50) * 4 + 3] == std.f64.round((2.0 * ONE + BOTH) * 255.0).to_u8()
+}

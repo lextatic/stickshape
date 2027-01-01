@@ -1,0 +1,58 @@
+namespace stickshape_app.games
+
+priv const HELPERS: str = " services.exe winedevice.exe plugplay.exe svchost.exe explorer.exe rpcss.exe tabtip.exe steam.exe conhost.exe wineboot.exe start.exe cmd.exe iexplore.exe xalia.exe wineserver reaper srt-bwrap bwrap pv-adverb pressure-vessel steam-launch-wr steam-runtime-l python3 python bash sh env proton gamescope mangohud mangoapp gamemoded steam steamwebhelper fossilize_repla steamerrorrepor "
+
+priv fn helper(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    if HELPERS.contains(" $low ") { return true }
+    for start in ["easyanticheat", "start_protected", "epicgameslaunc", "epicwebhelper", "unrealcefsubpr", "crashreport", "unitycrashhand", "crashpad"] {
+        if low.starts_with(start) { return true }
+    }
+    false
+}
+
+priv fn from_steam(environ: str) -> bool {
+    for part in environ.split("\0") { if part.starts_with("SteamAppId=") { return part.len() > 11 && part != "SteamAppId=0" } }
+    false
+}
+
+pub fn running() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for pid in stickshape.game.pids() {
+        let name = (std.sys.Fs.read_text("/proc/$pid/comm") ?? "").trim()
+        if name.is_empty() || helper(name) || out.contains(name) { continue }
+        let command = std.text.ascii_lower_str(std.sys.Fs.read_text("/proc/$pid/cmdline") ?? "")
+        let windows = command.split("\0")[0].ends_with(".exe")
+        if windows || from_steam(std.sys.Fs.read_text("/proc/$pid/environ") ?? "") { out.push(name) }
+    }
+    out.sort()
+    out
+}
+
+pub fn label(game: str) -> str {
+    if game == stickshape.game.ROCKET_LEAGUE { return "Rocket League" }
+    for end in [".exe", ".ex", ".e"] {
+        if game.ends_with(end) && game.len() > end.len() { return game[0..game.len() - end.len()].clone() }
+    }
+    game.clone()
+}
+
+test "games are listed, their helpers are not" {
+    provide { std.sys.MemFs } {
+        for p in ["1", "2", "3", "4", "5"] { std.sys.Fs.make_dir_all("/proc/$p")? }
+        std.sys.write_text("/proc/1/comm", "RocketLeague.ex\n")?
+        std.sys.write_text("/proc/1/cmdline", "Z:\\games\\RocketLeague.exe\0-flag\0")?
+        std.sys.write_text("/proc/2/comm", "services.exe\n")?
+        std.sys.write_text("/proc/2/cmdline", "C:\\windows\\services.exe\0")?
+        std.sys.write_text("/proc/3/comm", "haste\n")?
+        std.sys.write_text("/proc/3/cmdline", "/games/haste\0")?
+        std.sys.write_text("/proc/3/environ", "HOME=/x\0SteamAppId=1796470\0")?
+        std.sys.write_text("/proc/4/comm", "firefox\n")?
+        std.sys.write_text("/proc/4/cmdline", "/usr/bin/firefox\0")?
+        std.sys.write_text("/proc/4/environ", "HOME=/x\0")?
+        std.sys.write_text("/proc/5/comm", "reaper\n")?
+        std.sys.write_text("/proc/5/environ", "SteamAppId=5\0")?
+        assert running() == ["RocketLeague.ex", "haste"]
+    }
+    assert label("RocketLeague.ex") == "Rocket League" && label("Peak.exe") == "Peak" && label("haste") == "haste"
+}

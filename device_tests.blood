@@ -1,0 +1,16 @@
+namespace stickshape.device
+
+test "face buttons keep their position on the pad" {
+    assert xbox_key(304) == Option.Some(304u16) // cross -> A
+    assert xbox_key(305) == Option.Some(305u16) // circle -> B
+    assert xbox_key(308) == Option.Some(307u16) // square -> X
+    assert xbox_key(307) == Option.Some(308u16) // triangle -> Y
+    assert xbox_key(312).is_none() && xbox_key(313).is_none()
+}
+
+test "axis conversion covers the full range both ways" {
+    assert unit(AbsInfo { value: 0, max: 255 }) == -1.0
+    assert unit(AbsInfo { value: 255, max: 255 }) == 1.0
+    assert unit(AbsInfo {}) == 0.0
+    assert to_axis(1.0) == 32767 && to_axis(-1.0) == -32767 && to_axis(0.0) == 0
+}

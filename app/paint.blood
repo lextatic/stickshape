@@ -1,0 +1,218 @@
+/// Sizes are in points; `k` turns them into pixels.
+namespace stickshape_app.paint
+
+@derive(Copy, Eq) pub struct Color { r: f64, g: f64, b: f64, a: f64 = 1.0 }
+@derive(Copy, Eq) pub struct Pt { x: f64, y: f64 }
+@derive(Copy, Eq) pub struct Rect { x: f64, y: f64, w: f64, h: f64 }
+@derive(Copy, Eq) pub enum Face { Title, Bold, Body, Small }
+@derive(Copy, Eq) pub enum Align { Left, Center, Right }
+
+pub fn rgb(hex: u32) -> Color {
+    Color {
+        r: ((hex >> 16) & 255).to_f64() / 255.0, g: ((hex >> 8) & 255).to_f64() / 255.0, b: (hex & 255).to_f64() / 255.0,
+    }
+}
+
+pub fn Color.fade(c: Color, a: f64) -> Color { Color { a: c.a * a, ..c } }
+
+pub fn Rect.has(r: Rect, x: f64, y: f64) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+pub fn Rect.grow(r: Rect, by: f64) -> Rect { Rect { x: r.x - by, y: r.y - by, w: r.w + 2.0 * by, h: r.h + 2.0 * by } }
+pub fn Rect.mid_y(r: Rect) -> f64 { r.y + r.h / 2.0 }
+
+pub struct Label { text: str, x: f64, y: f64, face: Face, color: Color, align: Align, max: f64 }
+
+pub enum Step {
+    Shapes { from: u64, count: u64 },
+    Label { at: u64 },
+    Picture { to: Rect },
+    Clip { to: Option<Rect> },
+}
+
+pub struct Paint {
+    k: f64 = 1.0,
+    steps: Vec<Step> = [],
+    corners: Vec<stickshape_app.sdl.Vertex> = [],
+    index: Vec<i32> = [],
+    labels: Vec<Label> = [],
+}
+
+pub fn Paint.begin(mut p: Paint, k: f64) {
+    p.k = k
+    p.steps.clear()
+    p.corners.clear()
+    p.index.clear()
+    p.labels.clear()
+}
+
+/// Labels are placed by the middle of their line. `max` is the width to cut them to, or 0.
+pub fn Paint.text(mut p: Paint, text: str, x: f64, y: f64, face: Face, color: Color, align: Align, max: f64) {
+    if text.is_empty() { return }
+    p.labels.push(Label { text: text.clone(), x, y, face, color, align, max })
+    p.steps.push(.Label { at: p.labels.len() - 1 })
+}
+
+pub fn Paint.picture(mut p: Paint, to: Rect) { p.steps.push(.Picture { to }) }
+pub fn Paint.clip(mut p: Paint, to: Option<Rect>) { p.steps.push(.Clip { to }) }
+
+priv fn Paint.corner(mut p: Paint, x: f64, y: f64, c: Color) -> i32 {
+    p.corners.push(stickshape_app.sdl.Vertex {
+        x: (x * p.k).to_f32(), y: (y * p.k).to_f32(),
+        r: c.r.to_f32(), g: c.g.to_f32(), b: c.b.to_f32(), a: c.a.to_f32(),
+    })
+    (p.corners.len() - 1).to_i32()
+}
+
+priv fn Paint.triangles(mut p: Paint, ix: Vec<i32>) {
+    let from = p.index.len()
+    let n = p.steps.len()
+    for i in ix { p.index.push(i) }
+    if n > 0 {
+        if p.steps[n - 1] is .Shapes { from: start, count } {
+            p.steps[n - 1] = .Shapes { from: start, count: count + ix.len() }
+            return
+        }
+    }
+    p.steps.push(.Shapes { from, count: ix.len() })
+}
+
+/// The direction at a right angle to the way from `a` to `b`, one long, or zero if they are the same.
+priv fn unit(a: Pt, b: Pt) -> Pt {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let d = std.f64.sqrt(dx * dx + dy * dy)
+    if d < 0.000001 { Pt { x: 0.0, y: 0.0 } } else { Pt { x: 0.0 - dy / d, y: dx / d } }
+}
+
+/// The direction to push point `i` of a line out in, longer at corners so that the line keeps its width.
+priv fn normal(points: Vec<Pt>, i: u64, closed: bool) -> Pt {
+    let n = points.len()
+    let here = points[i]
+    let before = if i > 0 { points[i - 1] } else if closed { points[n - 1] } else { here }
+    let after = if i + 1 < n { points[i + 1] } else if closed { points[0] } else { here }
+    let a = unit(before, here)
+    let b = unit(here, after)
+    let mx = a.x + b.x
+    let my = a.y + b.y
+    let m = mx * mx + my * my
+    if m < 0.000001 { return a }
+    let one = (a.x * a.x + a.y * a.y) < 0.5 || (b.x * b.x + b.y * b.y) < 0.5
+    // 2 / |a + b|^2 gives the exact corner; past about 3 times the width it would become a spike.
+    let grow = if one { 1.0 } else { std.f64.min(2.0 / m, 3.0 / std.f64.sqrt(m)) }
+    Pt { x: mx * grow, y: my * grow }
+}
+
+pub fn Paint.line(mut p: Paint, points: Vec<Pt>, width: f64, color: Color, closed: bool) {
+    let n = points.len()
+    if n < 2 { return }
+    let soft = 0.5 / p.k
+    let half = std.f64.max(width / 2.0, soft)
+    let clear = color.fade(0.0)
+    let first = p.corners.len().to_i32()
+    for i in 0..n {
+        let d = normal(points, i, closed)
+        let q = points[i]
+        let outs: [f64; 4] = [half + soft, half - soft, soft - half, 0.0 - half - soft]
+        for j in 0..4u64 { let _ = p.corner(q.x + d.x * outs[j], q.y + d.y * outs[j], if j == 0 || j == 3 { clear } else { color }) }
+    }
+    let ix: Vec<i32> = []
+    for i in 0..(if closed { n } else { n - 1 }) {
+        let a = first + (i * 4).to_i32()
+        let b = first + (((i + 1) % n) * 4).to_i32()
+        for j in 0..3i32 { for v in [a + j, a + j + 1, b + j, b + j, a + j + 1, b + j + 1] { ix.push(v) } }
+    }
+    p.triangles(ix)
+}
+
+/// A filled shape with soft edges. The points must go round a shape without dents.
+pub fn Paint.fill(mut p: Paint, points: Vec<Pt>, color: Color) {
+    let n = points.len()
+    if n < 3 { return }
+    let soft = 0.5 / p.k
+    let area = 0.0
+    for i in 0..n { let a = points[i]; let b = points[(i + 1) % n]; area = area + a.x * b.y - b.x * a.y }
+    let out = if area > 0.0 { 0.0 - soft } else { soft }
+    let first = p.corners.len().to_i32()
+    for i in 0..n {
+        let d = normal(points, i, true)
+        let q = points[i]
+        let _ = p.corner(q.x - d.x * out, q.y - d.y * out, color)
+        let _ = p.corner(q.x + d.x * out, q.y + d.y * out, color.fade(0.0))
+    }
+    let ix: Vec<i32> = []
+    for i in 0..n {
+        let a = first + (i * 2).to_i32()
+        let b = first + (((i + 1) % n) * 2).to_i32()
+        for v in [first, a, b, a, a + 1, b, b, a + 1, b + 1] { ix.push(v) }
+    }
+    p.triangles(ix)
+}
+
+pub fn circle(x: f64, y: f64, r: f64) -> Vec<Pt> {
+    let n = std.f64.clamp(r * 1.5, 16.0, 180.0).to_u64()
+    let out: Vec<Pt> = []
+    for i in 0..n {
+        let a = i.to_f64() * 6.283185307179586 / n.to_f64()
+        out.push(Pt { x: x + r * std.f64.cos(a), y: y + r * std.f64.sin(a) })
+    }
+    out
+}
+
+pub fn Paint.disc(mut p: Paint, x: f64, y: f64, r: f64, color: Color) { p.fill(circle(x, y, r), color) }
+
+priv fn rounded(b: Rect, radius: f64) -> Vec<Pt> {
+    let r = std.f64.min(radius, std.f64.min(b.w, b.h) / 2.0)
+    let out: Vec<Pt> = []
+    for q in 0..4u64 {
+        let cx = if q == 0 || q == 3 { b.x + b.w - r } else { b.x + r }
+        let cy = if q < 2 { b.y + b.h - r } else { b.y + r }
+        for i in 0..=6u64 {
+            let a = (q.to_f64() + i.to_f64() / 6.0) * 1.5707963267948966
+            out.push(Pt { x: cx + r * std.f64.cos(a), y: cy + r * std.f64.sin(a) })
+        }
+    }
+    out
+}
+
+pub fn Paint.block(mut p: Paint, b: Rect, radius: f64, color: Color) {
+    if b.w > 0.0 && b.h > 0.0 { p.fill(rounded(b, radius), color) }
+}
+
+pub fn Paint.frame(mut p: Paint, b: Rect, radius: f64, width: f64, color: Color) {
+    p.line(rounded(b.grow(0.0 - width / 2.0), radius), width, color, true)
+}
+
+test "a line is as wide as asked, with a soft pixel on each side" {
+    let p = Paint {}
+    p.begin(2.0)
+    p.line([Pt { x: 0.0, y: 10.0 }, Pt { x: 50.0, y: 10.0 }], 4.0, rgb(0xffffff), false)
+    let low = 1000.0
+    let high = 0.0
+    for c in p.corners {
+        if c.a > 0.5 { low = std.f64.min(low, c.y.to_f64()); high = std.f64.max(high, c.y.to_f64()) }
+    }
+    assert high - low == 7.0 // 8 pixels, less half a soft pixel each side
+    assert p.steps.len() == 1 && p.index.len() == 18
+}
+
+test "a sharp corner keeps its point" {
+    let p = Paint {}
+    p.begin(1.0)
+    p.line([Pt { x: 0.0, y: 0.0 }, Pt { x: 100.0, y: 0.0 }, Pt { x: 100.0, y: 100.0 }], 3.0, rgb(0xffffff), false)
+    let far = 0.0
+    for c in p.corners { far = std.f64.max(far, c.x.to_f64()) }
+    assert std.f64.abs(far - 102.0) < 0.001
+}
+
+test "filled shapes stay inside their outline whichever way round they are given" {
+    for flip in [false, true] {
+        let pts = circle(50.0, 50.0, 20.0)
+        if flip { pts.reverse() }
+        let p = Paint {}
+        p.begin(1.0)
+        p.fill(pts, rgb(0xffffff))
+        for c in p.corners {
+            let d = std.f64.sqrt((c.x.to_f64() - 50.0) * (c.x.to_f64() - 50.0) + (c.y.to_f64() - 50.0) * (c.y.to_f64() - 50.0))
+            assert if c.a > 0.5 { d < 19.6 } else { d > 20.4 }
+        }
+    }
+}

@@ -1,0 +1,296 @@
+/// The controller loop: real pad in, shaped sticks out. It never waits for the app; the two
+/// sides share only atomics and a lock that is taken when the settings or the game change.
+namespace stickshape.pump
+
+pub struct Live {
+    /// Per stick: raw x, raw y, output x, output y as four i16s, so a reader never sees half a move.
+    left: std.sync.Atomic<u64>,
+    right: std.sync.Atomic<u64>,
+    connected: std.sync.Atomic<bool>,
+    frames: std.sync.Atomic<u64>,
+    work_ns: std.sync.Atomic<u64>,
+    /// Which sticks have their timed edges on right now: 1 left, 2 right.
+    timed: std.sync.Atomic<u64>,
+    /// Bit `code - 304` is on while that button of the real pad is held.
+    buttons: std.sync.Atomic<u64>,
+    /// The profile in use, counted from 1. 0 means the sticks are being left alone.
+    active: std.sync.Atomic<u64>,
+    saved: std.sync.Atomic<u64>,
+    version: std.sync.Atomic<u64>,
+}
+
+pub struct State {
+    settings: stickshape.settings.Settings,
+    playing: str,
+    tuning: stickshape.settings.Tuning,
+}
+
+pub fn State.new(settings: stickshape.settings.Settings) -> State {
+    let tuning = settings.tuning("")
+    State { settings: settings.clone(), playing: "", tuning }
+}
+
+pub fn State.retune(mut s: State, live: Live) {
+    s.tuning = s.settings.tuning(s.playing)
+    live.active.store(s.tuning.active, std.sync.Ordering.Relaxed)
+    let _ = live.version.fetch_add(1, std.sync.Ordering.Release)
+}
+
+pub fn Live.new() -> Live {
+    Live {
+        left: std.sync.Atomic.new<u64>(0),
+        right: std.sync.Atomic.new<u64>(0),
+        connected: std.sync.Atomic.new<bool>(false),
+        frames: std.sync.Atomic.new<u64>(0),
+        work_ns: std.sync.Atomic.new<u64>(0),
+        timed: std.sync.Atomic.new<u64>(0),
+        buttons: std.sync.Atomic.new<u64>(0),
+        active: std.sync.Atomic.new<u64>(0),
+        saved: std.sync.Atomic.new<u64>(1),
+        version: std.sync.Atomic.new<u64>(1),
+    }
+}
+
+pub fn pack(a: i32, b: i32, c: i32, d: i32) -> u64 {
+    a.to_u16().to_u64() | (b.to_u16().to_u64() << 16) | (c.to_u16().to_u64() << 32) | (d.to_u16().to_u64() << 48)
+}
+
+pub fn unpack(w: u64) -> [i32; 4] {
+    let out: [i32; 4] = [0; 4]
+    for i in 0..4u64 { out[i] = (w >> (i * 16)).to_u16().to_i16().to_i32() }
+    out
+}
+
+@derive(Copy)
+priv struct Out { events: stickshape.device.Events, n: u64 }
+
+priv fn Out.new() -> Out {
+    Out { events: stickshape.device.Events { items: [stickshape.device.Event {}; 64] }, n: 0 }
+}
+
+priv fn Out.push(mut o: Out, kind: u16, code: u16, value: i32) {
+    o.events.items[o.n] = stickshape.device.Event { kind, code, value }
+    o.n = o.n + 1
+}
+
+priv fn Out.send(mut o: Out, fd: i32) needs { stickshape.device.Sys } fails { std.os.Errno } {
+    if o.n == 0 { return }
+    o.push(stickshape.device.EV_SYN, stickshape.device.SYN_REPORT, 0)
+    let _ = stickshape.device.Sys.write_events(fd, o.events, o.n * stickshape.device.EVENT_BYTES)?
+    o.n = 0
+}
+
+priv struct Session {
+    pad: stickshape.device.Pad,
+    tuning: stickshape.settings.Tuning,
+    /// The stick values the virtual pad shows now: left x, left y, right x, right y.
+    sent: [i32; 4],
+    /// When each stick's timed edges end, in `now_ns` time. 0 when they are off.
+    until: [u64; 2],
+}
+
+priv fn Session.pressed(mut s: Session, code: u16, now: u64) {
+    if s.tuning.active == 0 { return }
+    let sticks: [stickshape.engine.Stick; 2] = [s.tuning.left, s.tuning.right]
+    for i in 0..2u64 {
+        if sticks[i].timed && sticks[i].timed_button == code {
+            s.until[i] = now + sticks[i].timed_ms.to_u64() * 1000000
+        }
+    }
+}
+
+priv fn Session.expire(mut s: Session, now: u64) -> bool {
+    let ended = false
+    for i in 0..2u64 {
+        if s.until[i] != 0 && now >= s.until[i] { s.until[i] = 0; ended = true }
+    }
+    ended
+}
+
+pub fn patience(until: [u64; 2], now: u64) -> i32 {
+    let ms: u64 = 50
+    for t in until {
+        if t == 0 { continue }
+        let left = if t > now { (t - now + 999999) / 1000000 } else { 0 }
+        if left < ms { ms = left }
+    }
+    ms.to_i32()
+}
+
+priv fn Session.sticks(mut s: Session, mut out: Out, live: Live) {
+    let lx = stickshape.device.unit(s.pad.axes[0])
+    let ly = stickshape.device.unit(s.pad.axes[1])
+    let rx = stickshape.device.unit(s.pad.axes[3])
+    let ry = stickshape.device.unit(s.pad.axes[4])
+    let l = stickshape.engine.Vec2 { x: lx, y: ly }
+    let r = stickshape.engine.Vec2 { x: rx, y: ry }
+    if s.tuning.active != 0 {
+        l = s.tuning.left_fix.apply(lx, ly)
+        r = s.tuning.right_fix.apply(rx, ry)
+        l = (if s.until[0] != 0 { s.tuning.left.while_timed() } else { s.tuning.left }).apply(l.x, l.y)
+        r = (if s.until[1] != 0 { s.tuning.right.while_timed() } else { s.tuning.right }).apply(r.x, r.y)
+    }
+    let now: [i32; 4] = [
+        stickshape.device.to_axis(l.x), stickshape.device.to_axis(l.y),
+        stickshape.device.to_axis(r.x), stickshape.device.to_axis(r.y),
+    ]
+    let codes: [u16; 4] = [0, 1, 3, 4]
+    for i in 0..4u64 {
+        if now[i] != s.sent[i] { out.push(stickshape.device.EV_ABS, codes[i], now[i]) }
+    }
+    s.sent = now
+    let order = std.sync.Ordering.Relaxed
+    live.timed.store((if s.until[0] != 0 { 1 } else { 0 }) + (if s.until[1] != 0 { 2 } else { 0 }), order)
+    live.left.store(pack(stickshape.device.to_axis(lx), stickshape.device.to_axis(ly), now[0], now[1]), order)
+    live.right.store(pack(stickshape.device.to_axis(rx), stickshape.device.to_axis(ry), now[2], now[3]), order)
+}
+
+/// Sends the pad's whole state: at the start, and after the kernel dropped events.
+priv fn Session.resend(mut s: Session, fd: i32, live: Live) needs { stickshape.device.Sys } fails { std.os.Errno } {
+    s.pad.refresh()?
+    let keys = s.pad.keys()?
+    let out = Out.new()
+    for code in stickshape.device.PAD_KEYS {
+        if stickshape.device.xbox_key(code) is .Some(to) {
+            out.push(stickshape.device.EV_KEY, to, if keys.has(code) { 1 } else { 0 })
+        }
+    }
+    let direct: [u64; 4] = [2, 5, 6, 7]
+    for i in direct { out.push(stickshape.device.EV_ABS, stickshape.device.PAD_AXES[i], s.pad.axes[i].value) }
+    s.sticks(mut out, live)
+    out.send(fd)?
+}
+
+priv fn neutral(fd: i32, live: Live) needs { stickshape.device.Sys } fails { std.os.Errno } {
+    let out = Out.new()
+    for code in stickshape.device.PAD_KEYS { out.push(stickshape.device.EV_KEY, code, 0) }
+    for code in stickshape.device.PAD_AXES { out.push(stickshape.device.EV_ABS, code, 0) }
+    out.send(fd)?
+    live.left.store(0, std.sync.Ordering.Relaxed)
+    live.right.store(0, std.sync.Ordering.Relaxed)
+    live.timed.store(0, std.sync.Ordering.Relaxed)
+    live.buttons.store(0, std.sync.Ordering.Relaxed)
+}
+
+priv fn serve_rumble(mut v: stickshape.device.Virtual, pad_fd: i32) needs { stickshape.device.Sys } {
+    let events = stickshape.device.Events { items: [stickshape.device.Event {}; 64] }
+    let got = stickshape.device.Sys.read_events(v.fd, mut events, stickshape.device.BATCH * stickshape.device.EVENT_BYTES) ?? 0
+    for i in 0..(got.to_u64() / stickshape.device.EVENT_BYTES) {
+        let _ = try v.rumble(events.items[i], pad_fd)
+    }
+}
+
+priv fn wait(fds: [i32; 2], n: u64, timeout_ms: i32) -> [i16; 2] needs { stickshape.device.Sys } {
+    let batch = std.os.poll_batch(fds[0], std.os.POLLIN)
+    batch.items[1] = std.os.PollFd { fd: fds[1], events: std.os.POLLIN, revents: 0 }
+    let ready = stickshape.device.Sys.poll(mut batch, std.ffi.CNfds.from_u64(n), timeout_ms) ?? 0
+    if ready <= 0 { return [0, 0] }
+    [batch.items[0].revents, batch.items[1].revents]
+}
+
+priv fn session(mut s: Session, mut v: stickshape.device.Virtual, live: Live, state: std.sync.Mutex<State>)
+    needs { stickshape.device.Sys }
+    fails { std.os.Errno }
+{
+    let relaxed = std.sync.Ordering.Relaxed
+    let seen: u64 = 0
+    let dropped = false
+    let out = Out.new()
+    let events = stickshape.device.Events { items: [stickshape.device.Event {}; 64] }
+    s.tuning = state.with { mut c => c.tuning }
+    s.resend(v.fd, live)?
+    while true {
+        let ready = wait([s.pad.fd, v.fd], 2, patience(s.until, std.perf.now_ns()))
+        let ended = s.expire(std.perf.now_ns())
+        let version = live.version.load(std.sync.Ordering.Acquire)
+        let fresh = version != seen
+        if fresh {
+            let next = state.with { mut c => c.tuning }
+            if next.active != s.tuning.active { s.until = [0; 2] }
+            s.tuning = next
+            seen = version
+        }
+        if fresh || ended {
+            s.sticks(mut out, live)
+            out.send(v.fd)?
+        }
+        if ready[1] != 0 { serve_rumble(mut v, s.pad.fd) }
+        if ready[0] == 0 { continue }
+        let got = stickshape.device.Sys.read_events(s.pad.fd, mut events, stickshape.device.BATCH * stickshape.device.EVENT_BYTES)?
+        let began = std.perf.now_ns()
+        for i in 0..(got.to_u64() / stickshape.device.EVENT_BYTES) {
+            let e = events.items[i]
+            if e.kind == stickshape.device.EV_SYN && e.code == stickshape.device.SYN_DROPPED {
+                dropped = true
+                out.n = 0
+            } else if e.kind == stickshape.device.EV_SYN && e.code == stickshape.device.SYN_REPORT {
+                if dropped {
+                    dropped = false
+                    s.resend(v.fd, live)?
+                } else {
+                    s.sticks(mut out, live)
+                    out.send(v.fd)?
+                }
+                let _ = live.frames.fetch_add(1, relaxed)
+            } else if dropped {
+                continue
+            } else if e.kind == stickshape.device.EV_KEY {
+                // Before the sticks go out, so the press and the straightened stick arrive together.
+                if e.value == 1 { s.pressed(e.code, began) }
+                if e.code >= 304 && e.code < 320 {
+                    let bit = 1u64 << (e.code - 304).to_u64()
+                    let held = live.buttons.load(relaxed)
+                    live.buttons.store(if e.value == 0 { held & ~bit } else { held | bit }, relaxed)
+                }
+                if stickshape.device.xbox_key(e.code) is .Some(to) { out.push(e.kind, to, e.value) }
+            } else if e.kind == stickshape.device.EV_ABS {
+                for a in 0..8u64 {
+                    if stickshape.device.PAD_AXES[a] == e.code {
+                        s.pad.axes[a].value = e.value
+                        if a == 2 || a >= 5 { out.push(e.kind, e.code, e.value) }
+                    }
+                }
+            }
+        }
+        live.work_ns.store(std.perf.now_ns() - began, relaxed)
+    }
+}
+
+/// Keeps the virtual pad alive and connects the real one whenever it appears. `wanted` is a device
+/// path, or empty for the first supported pad.
+pub fn run(live: Live, state: std.sync.Mutex<State>, wanted: str, test_id: bool)
+    needs { stickshape.device.Sys, std.sys.Stdio }
+    fails { std.os.Errno }
+{
+    let v = stickshape.device.Virtual.create(test_id)?
+    stickshape.device.go_first()
+    let told = ""
+    while true {
+        let path = wanted.clone()
+        if path.is_empty() {
+            let pads = stickshape.device.find_pads()
+            if pads.len() > 0 { path = pads[0].path.clone() }
+        }
+        let note = "waiting for a PlayStation controller"
+        if !path.is_empty() {
+            match (try stickshape.device.Pad.open(path)) {
+                .Ok(pad) => {
+                    std.sys.Stdio.eprintln("connected: $path")
+                    live.connected.store(true, std.sync.Ordering.Relaxed)
+                    let s = Session { pad, tuning: stickshape.settings.Tuning {}, sent: [0; 4], until: [0; 2] }
+                    let _ = try session(mut s, mut v, live, state)
+                    live.connected.store(false, std.sync.Ordering.Relaxed)
+                    let Session { pad: gone, .. } = move s
+                    gone.close()
+                    v.real_effect = [-1; 16]
+                    neutral(v.fd, live)?
+                    note = "controller disconnected, waiting for it"
+                }
+                .Err(e) => { note = "can't use $path yet: ${e.message()}" }
+            }
+        }
+        if note != told { std.sys.Stdio.eprintln(note); told = note }
+        let ready = wait([v.fd, v.fd], 1, 500)
+        if ready[0] != 0 { serve_rumble(mut v, -1) }
+    }
+}

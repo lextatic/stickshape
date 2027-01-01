@@ -1,0 +1,729 @@
+namespace stickshape_app.app
+
+@derive(Copy, Eq) pub enum Tab { Shape, Edges, Center, Response, Clean }
+
+pub enum Measure { Idle, Rest { at: stickshape.cleanup.Rest }, Rim { at: stickshape.cleanup.Rim } }
+
+pub struct App {
+    ui: stickshape_app.ui.Ui = stickshape_app.ui.Ui {},
+    settings: stickshape.settings.Settings,
+    now: stickshape.link.Now = stickshape.link.Now {},
+    linked_up: bool = false,
+    unsent: bool = false,
+    profile: u64 = 0,
+    right: bool = false,
+    tab: Tab = .Shape,
+    /// Applied after the frame, so that a box being typed in can finish first.
+    next_profile: u64 = 0,
+    next_right: bool = false,
+    next_tab: Tab = .Shape,
+    trail: Vec<stickshape_app.paint.Pt> = [],
+    /// When the timed edges of the profile on screen end, if it isn't the one in use.
+    timed_until: u64 = 0,
+    buttons: u64 = 0,
+    measure: Measure = .Idle,
+    /// The center deadzone that suits each stick, once measured. 0 before that.
+    suits: [f64; 2] = [0.0, 0.0],
+    past: Vec<stickshape.settings.Settings> = [],
+    past_ms: u64 = 0,
+    scroll: f64 = 0.0,
+    tall: f64 = 0.0,
+    updates: u64 = 0,
+    count_frames: u64 = 0,
+    count_ms: u64 = 0,
+    games: Vec<str> = [],
+}
+
+@derive(Copy, Eq)
+pub struct Scene { stick: stickshape.engine.Stick, lit: bool, pixels: u64 }
+
+priv const MARGIN: f64 = 16.0
+priv const LEFT: f64 = 216.0
+priv const PANEL: f64 = 408.0
+priv const HEADER: f64 = 54.0
+priv const RIM: f64 = 0.88
+
+priv fn at(x: f64, y: f64, w: f64, h: f64) -> stickshape_app.paint.Rect { stickshape_app.paint.Rect { x, y, w, h } }
+priv fn pt(x: f64, y: f64) -> stickshape_app.paint.Pt { stickshape_app.paint.Pt { x, y } }
+priv fn ink(hex: u32) -> stickshape_app.paint.Color { stickshape_app.paint.rgb(hex) }
+priv fn pct(v: f64) -> str { stickshape_app.ui.tidy(v * 100.0, 1) }
+
+pub fn App.stick(a: App) -> stickshape.engine.Stick {
+    let p = a.settings.profiles[a.profile]
+    if a.right { p.right } else { p.left }
+}
+
+priv fn App.set_stick(mut a: App, s: stickshape.engine.Stick) {
+    if a.right { a.settings.profiles[a.profile].right = s } else { a.settings.profiles[a.profile].left = s }
+}
+
+pub fn App.fix(a: App) -> stickshape.engine.Fix { if a.right { a.settings.right_fix } else { a.settings.left_fix } }
+
+priv fn App.set_fix(mut a: App, f: stickshape.engine.Fix) { if a.right { a.settings.right_fix = f } else { a.settings.left_fix = f } }
+
+priv fn App.in_use(a: App) -> bool { a.now.active == a.profile + 1 }
+
+priv fn App.reading(a: App, i: u64) -> f64 { a.now.sticks[i + (if a.right { 4 } else { 0 })].to_f64() / 32767.0 }
+
+priv fn App.raw(a: App) -> stickshape.engine.Vec2 { stickshape.engine.Vec2 { x: a.reading(0), y: a.reading(1) } }
+
+pub fn App.lit(a: App, t_ms: u64) -> bool {
+    if a.in_use() { (a.now.timed & (if a.right { 2 } else { 1 })) != 0 } else { t_ms < a.timed_until }
+}
+
+pub fn App.result(a: App, t_ms: u64) -> stickshape.engine.Vec2 {
+    if a.in_use() { return stickshape.engine.Vec2 { x: a.reading(2), y: a.reading(3) } }
+    let s = a.stick()
+    let raw = a.raw()
+    let p = a.fix().apply(raw.x, raw.y)
+    (if a.lit(t_ms) { s.while_timed() } else { s }).apply(p.x, p.y)
+}
+
+pub fn App.hear(mut a: App, now: stickshape.link.Now, t_ms: u64) {
+    let s = a.stick()
+    if s.timed {
+        let bit = 1u64 << (s.timed_button - 304).to_u64()
+        if (now.buttons & bit) != 0 && (a.buttons & bit) == 0 { a.timed_until = t_ms + s.timed_ms.to_u64() }
+    }
+    a.buttons = now.buttons
+    a.now = now
+    let raw = a.raw()
+    match a.measure {
+        .Idle => {}
+        .Rest { at: r } => {
+            let m = r
+            m.feed(raw.x, raw.y, t_ms)
+            if m.done() {
+                a.suits[if a.right { 1 } else { 0 }] = m.deadzone()
+                a.measure = .Rim { at: stickshape.cleanup.Rim { rest_x: m.x(), rest_y: m.y() } }
+            } else { a.measure = .Rest { at: m } }
+        }
+        .Rim { at: r } => {
+            let m = r
+            m.feed(raw.x, raw.y)
+            if m.done() { a.set_fix(m.fix()); a.unsent = true; a.measure = .Idle } else { a.measure = .Rim { at: m } }
+        }
+    }
+    if t_ms >= a.count_ms + 1000 {
+        a.updates = if a.count_ms == 0 || now.frames < a.count_frames { 0 } else { (now.frames - a.count_frames) * 1000 / (t_ms - a.count_ms) }
+        a.count_frames = now.frames
+        a.count_ms = t_ms
+    }
+}
+
+pub fn App.load(mut a: App, s: stickshape.settings.Settings) {
+    a.settings = s.clone()
+    if a.profile >= a.settings.profiles.len() { a.profile = 0 }
+    a.next_profile = a.profile
+}
+
+priv fn App.header(mut a: App, w: f64) {
+    a.ui.p.block(at(0.0, 0.0, w, HEADER), 0.0, ink(stickshape_app.ui.CARD))
+    a.ui.p.text("Stickshape", MARGIN, HEADER / 2.0, .Title, ink(stickshape_app.ui.INK), .Left, 0.0)
+    let us = (a.now.work_ns + 500) / 1000
+    let status = if !a.linked_up {
+        "The background service isn't running. Run hide/on.sh to start it."
+    } else if !a.now.connected {
+        "Waiting for a PlayStation controller"
+    } else { "Connected, ${a.updates} updates/s, $us µs to process" }
+    a.ui.p.text(status, MARGIN + 118.0, HEADER / 2.0 + 1.0, .Small, ink(if a.linked_up && a.now.connected { stickshape_app.ui.SOFT } else { stickshape_app.ui.RAW }), .Left, w - 670.0)
+    let x = w - MARGIN - 220.0
+    if a.ui.pick("stick", at(x, 12.0, 220.0, 30.0), ["Left stick", "Right stick"], if a.right { 1 } else { 0 }) is .Some(i) { a.next_right = i == 1 }
+    let linked = a.settings.profiles[a.profile].linked
+    a.settings.profiles[a.profile].linked = a.ui.check("linked", x - 206.0, 15.0, 196.0, "Change both together", linked)
+    if a.ui.button("undo", at(x - 286.0, 12.0, 66.0, 30.0), "Undo", false) { a.undo() }
+}
+
+priv fn App.undo(mut a: App) {
+    if (try a.past.pop()) is .Ok(s) {
+        a.load(s)
+        a.unsent = true
+        // So that this step back isn't taken for a change of its own.
+        a.past_ms = std.u64.MAX
+    }
+}
+
+priv fn App.move_to(mut a: App, from: u64, to: u64) {
+    a.settings.move_profile(from, to)
+    a.profile = to
+    a.next_profile = to
+}
+
+/// How the stick on screen has moved since `was` was drawn: 0 not at all, 1 only the trembling of a
+/// stick at rest, 2 for real.
+pub fn App.stirred(a: App, was: [i32; 8]) -> u64 {
+    let out: u64 = 0
+    let from: u64 = if a.right { 4 } else { 0 }
+    for i in from..from + 4 {
+        let d = std.f64.abs((a.now.sticks[i] - was[i]).to_f64())
+        if d > 700.0 { return 2 }
+        if d > 0.0 { out = 1 }
+    }
+    out
+}
+
+pub fn App.settled(a: App) -> bool {
+    let n = a.trail.len()
+    if n == 0 { return true }
+    let to = a.trail[n - 1]
+    for q in a.trail { if std.f64.abs(q.x - to.x) + std.f64.abs(q.y - to.y) > 0.02 { return false } }
+    true
+}
+
+priv fn App.sidebar(mut a: App, h: f64) {
+    let x = MARGIN
+    let y = HEADER + MARGIN
+    a.ui.p.text("Profiles", x, y + 9.0, .Bold, ink(stickshape_app.ui.INK), .Left, 0.0)
+    y = y + 26.0
+    let n = a.settings.profiles.len()
+    let room = std.f64.max((h - y - 236.0) / 50.0, 3.0).to_u64()
+    let from: u64 = if a.profile >= room { a.profile + 1 - room } else { 0 }
+    let go: Option<(u64, u64)> = .None
+    for i in from..(if from + room < n { from + room } else { n }) {
+        let p = a.settings.profiles[i].clone()
+        let r = at(x, y, LEFT, 44.0)
+        if a.ui.button("profile/$i", r, "", i == a.profile) { a.next_profile = i; a.ui.held = "profile/$i" }
+        if a.ui.held == "profile/$i" && a.ui.input.down {
+            if a.ui.input.y < y - 28.0 && i > from { go = .Some((i, i - 1)) }
+            if a.ui.input.y > y + 72.0 && i + 1 < n && i + 1 < from + room { go = .Some((i, i + 1)) }
+        }
+        a.ui.p.text(p.name, x + 12.0, y + 15.0, .Bold, ink(stickshape_app.ui.INK), .Left, LEFT - 78.0)
+        a.ui.p.text(if p.mode == .On { "On, whatever is running" } else if p.game.is_empty() { "No game chosen" } else { "For ${stickshape_app.games.label(p.game)}" }, x + 12.0, y + 31.0, .Small, ink(stickshape_app.ui.SOFT), .Left, LEFT - 24.0)
+        if a.now.active == i + 1 {
+            a.ui.p.text("In use", x + LEFT - 12.0, y + 15.0, .Small, ink(stickshape_app.ui.ACCENT), .Right, 0.0)
+        } else if p.mode == .Off {
+            a.ui.p.text("Off", x + LEFT - 12.0, y + 15.0, .Small, ink(stickshape_app.ui.SOFT), .Right, 0.0)
+        }
+        y = y + 50.0
+    }
+    if go is .Some(g) {
+        let (i, to) = g
+        a.move_to(i, to)
+        a.ui.held = "profile/$to"
+        a.ui.focus = "profile/$to"
+    }
+    let b = (LEFT - 12.0) / 3.0
+    let room_left = n < stickshape.settings.MAX_PROFILES
+    if a.ui.button("new", at(x, y, b, 30.0), "New", false) && room_left {
+        a.settings.profiles.push(stickshape.settings.Profile { name: "Profile ${n + 1}" })
+        a.next_profile = n
+    }
+    if a.ui.button("copy", at(x + b + 6.0, y, b, 30.0), "Copy", false) && room_left {
+        let p = a.settings.profiles[a.profile].clone()
+        p.name = "${p.name} copy"
+        p.game = ""
+        p.mode = .Game
+        a.settings.profiles.push(p)
+        a.next_profile = n
+    }
+    if a.ui.button("delete", at(x + 2.0 * b + 12.0, y, b, 30.0), "Delete", false) && n > 1 {
+        let gone = a.profile + 1
+        let _ = try a.settings.profiles.remove(a.profile)
+        if a.settings.other == gone { a.settings.other = 0 } else if a.settings.other > gone { a.settings.other = a.settings.other - 1 }
+        if a.profile > 0 { a.profile = a.profile - 1 }
+        a.next_profile = a.profile
+    }
+    y = y + 36.0
+    let half = (LEFT - 6.0) / 2.0
+    if a.ui.button("move_up", at(x, y, half, 30.0), "Move up", false) && a.profile > 0 && go.is_none() {
+        a.move_to(a.profile, a.profile - 1)
+    }
+    if a.ui.button("move_down", at(x + half + 6.0, y, half, 30.0), "Move down", false) && a.profile + 1 < a.settings.profiles.len() && go.is_none() {
+        a.move_to(a.profile, a.profile + 1)
+    }
+    y = y + 52.0
+    a.ui.p.text("When no profile's game is running", x, y, .Small, ink(stickshape_app.ui.SOFT), .Left, LEFT)
+    let items: Vec<str> = ["Leave the sticks alone"]
+    for p in a.settings.profiles { items.push("Use ${p.name}") }
+    if a.ui.select("other", at(x, y + 12.0, LEFT, 30.0), items, a.settings.other) is .Some(i) { a.settings.other = i }
+}
+
+priv fn App.stage(mut a: App, x: f64, w: f64, h: f64, t_ms: u64) -> Scene {
+    let size = std.f64.min(w, h - HEADER - 2.0 * MARGIN - 112.0)
+    let box = at(x + (w - size) / 2.0, HEADER + MARGIN, size, size)
+    let mx = box.x + size / 2.0
+    let my = box.y + size / 2.0
+    let rim = size / 2.0 * RIM
+    let line = ink(stickshape_app.ui.LINE)
+    let accent = ink(stickshape_app.ui.ACCENT)
+    let orange = ink(stickshape_app.ui.RAW)
+    a.ui.p.block(box, 10.0, ink(stickshape_app.ui.CARD))
+    let s = a.stick()
+    let raw = a.raw()
+    let lit = a.lit(t_ms)
+    let measuring = a.tab == .Clean
+    let scene = Scene { stick: if lit { s.while_timed() } else { s }, lit, pixels: std.f64.round(2.0 * rim * a.ui.p.k).to_u64() }
+    if !measuring { a.ui.p.picture(at(mx - rim, my - rim, 2.0 * rim, 2.0 * rim)) }
+    a.ui.p.line([pt(mx - rim, my), pt(mx + rim, my)], 1.0, line, false)
+    a.ui.p.line([pt(mx, my - rim), pt(mx, my + rim)], 1.0, line, false)
+    a.ui.p.line([pt(mx - rim, my - rim), pt(mx + rim, my - rim), pt(mx + rim, my + rim), pt(mx - rim, my + rim)], 1.0, line, true)
+    if measuring {
+        a.cleaning(mx, my, rim)
+        return scene
+    }
+
+    if s.diag > 0.0 {
+        let t = s.diag_angle * 0.017453292519943295
+        let from = std.f64.max(1.0 - s.diag, 0.04) * rim
+        for u in [-1.0f64, 1.0] { for v in [-1.0f64, 1.0] {
+            let dx = u * std.f64.sin(t)
+            let dy = v * std.f64.cos(t)
+            a.ui.p.line([pt(mx + dx * from, my + dy * from), pt(mx + dx * rim, my + dy * rim)], 1.5, orange.fade(0.8), false)
+        } }
+    }
+    let edge: Vec<stickshape_app.paint.Pt> = []
+    for q in stickshape_app.picture.outline(s) { edge.push(pt(mx + q.x * rim, my + q.y * rim)) }
+    a.ui.p.line(edge, 2.0, accent, true)
+
+    let o = a.result(t_ms)
+    let thumb = a.fix().apply(raw.x, raw.y)
+    a.trail.push(pt(o.x, o.y))
+    if a.trail.len() > 40 { let _ = try a.trail.remove(0) }
+    let path: Vec<stickshape_app.paint.Pt> = []
+    for q in a.trail {
+        let p = pt(mx + q.x * rim, my + q.y * rim)
+        let n = path.len()
+        // Points on top of each other would leave the line without a direction.
+        if n == 0 || std.f64.abs(path[n - 1].x - p.x) + std.f64.abs(path[n - 1].y - p.y) > 0.5 { path.push(p) }
+    }
+    a.ui.p.line(path, 3.0, accent.fade(0.35), false)
+    a.ui.p.disc(mx + o.x * rim, my + o.y * rim, 9.0, accent)
+    a.ui.p.disc(mx + thumb.x * rim, my + thumb.y * rim, 5.0, orange)
+
+    let y = box.y + size + 20.0
+    let x0 = box.x + 4.0
+    let cols: [f64; 3] = [size - 160.0, size - 82.0, size - 4.0]
+    let heads: [str; 3] = ["X", "Y", "Tilt"]
+    for i in 0..3u64 { a.ui.p.text(heads[i], box.x + cols[i], y, .Small, ink(stickshape_app.ui.SOFT), .Right, 0.0) }
+    let used = a.in_use()
+    let rows: [(str, stickshape.engine.Vec2); 2] = [("Your thumb", thumb), (if used { "What the game gets" } else { "What this profile gives" }, o)]
+    for i in 0..2u64 {
+        let (name, v) = rows[i].clone()
+        let ry = y + 23.0 + i.to_f64() * 23.0
+        a.ui.p.disc(x0 + 5.0, ry, 5.0, if i == 0 { orange } else { accent })
+        a.ui.p.text(name, x0 + 18.0, ry, .Body, ink(stickshape_app.ui.INK), .Left, 0.0)
+        // Up is positive here, as people expect, though Linux reports it the other way.
+        let vals: [f64; 3] = [v.x, 0.0 - v.y, std.f64.sqrt(v.x * v.x + v.y * v.y)]
+        for c in 0..3u64 { a.ui.p.text(pct(vals[c]), box.x + cols[c], ry, .Body, ink(stickshape_app.ui.INK), .Right, 0.0) }
+    }
+    let foot = if lit { "Timed edges are on" } else if used {
+        "Shaded areas hold a direction at zero. The green line is the furthest the game sees."
+    } else if a.now.active == 0 {
+        "Not in use now: the game gets your sticks untouched. This shows what the profile would do."
+    } else { "Not in use now. This shows what the profile would do." }
+    a.ui.p.text(foot, x0, y + 72.0, if lit { .Bold } else { .Small }, ink(if lit { stickshape_app.ui.ACCENT } else { stickshape_app.ui.SOFT }), .Left, size)
+    scene
+}
+
+priv fn App.cleaning(mut a: App, mx: f64, my: f64, rim: f64) {
+    let accent = ink(stickshape_app.ui.ACCENT)
+    let orange = ink(stickshape_app.ui.RAW)
+    let soft = ink(stickshape_app.ui.SOFT)
+    // Uncorrected sticks can reach past 1 on the diagonals.
+    let r = rim * 0.9
+    a.ui.p.line(stickshape_app.paint.circle(mx, my, r), 1.0, soft, true)
+    let f = a.fix()
+    let reach = f.rim
+    let rest = pt(f.rest_x, f.rest_y)
+    let show = f.measured
+    if a.measure is .Rim { at: m } { reach = m.reach; rest = pt(m.rest_x, m.rest_y); show = true }
+    if a.measure is .Rest { at: _ } { show = false }
+    if show {
+        let line: Vec<stickshape_app.paint.Pt> = []
+        for i in 0..stickshape.engine.RIM_PARTS {
+            if reach[i] <= 0.0 { continue }
+            let t = i.to_f64() / 32.0 * 6.283185307179586
+            let p = pt(mx + (rest.x + reach[i] * std.f64.cos(t)) * r, my + (rest.y + reach[i] * std.f64.sin(t)) * r)
+            line.push(p)
+            a.ui.p.disc(p.x, p.y, 3.0, accent)
+        }
+        a.ui.p.line(line, 2.0, accent.fade(0.6), a.measure is .Idle)
+        a.ui.p.disc(mx + rest.x * r, my + rest.y * r, 3.0, accent)
+    }
+    let raw = a.raw()
+    a.ui.p.disc(mx + raw.x * r, my + raw.y * r, 6.0, orange)
+}
+
+priv fn App.note(mut a: App, x: f64, y: f64, w: f64, text: str) -> f64 {
+    a.ui.p.text(text, x, y + 8.0, .Small, ink(stickshape_app.ui.SOFT), .Left, w)
+    y + 18.0
+}
+
+priv fn App.head(mut a: App, x: f64, y: f64, text: str) -> f64 {
+    a.ui.p.text(text, x, y + 9.0, .Bold, ink(stickshape_app.ui.INK), .Left, 0.0)
+    y + 26.0
+}
+
+priv fn App.slide(mut a: App, mut y: f64, x: f64, w: f64, id: str, label: str, help: str, v: f64, r: stickshape_app.ui.Range) -> f64 {
+    let out = a.ui.slider(id, x, y, w, label, v, r)
+    y = y + 46.0
+    if !help.is_empty() { y = a.note(x, y, w, help) }
+    y = y + 8.0
+    out
+}
+
+priv fn upto(hi: f64) -> stickshape_app.ui.Range { stickshape_app.ui.Range { lo: 0.0, hi, step: 0.005 } }
+
+priv fn outer_at(o: stickshape.engine.Outer) -> u64 { match o { .Raw => 0, .Circle => 1, .Square => 2, .Hybrid => 3 } }
+
+priv fn App.shape_tab(mut a: App, x: f64, from: f64, w: f64) -> f64 {
+    let y = a.head(x, from, "Outer shape")
+    let s = a.stick()
+    if a.ui.pick("outer", at(x, y, w, 32.0), ["Raw", "Circle", "Square", "Hybrid"], outer_at(s.outer)) is .Some(i) {
+        s.outer = match i { 0 => .Raw, 1 => .Circle, 2 => .Square, _ => .Hybrid }
+    }
+    y = y + 42.0
+    if s.outer == .Square {
+        s.classic = a.ui.check("classic", x, y, w, "Classic square", s.classic)
+        y = a.note(x, y + 24.0, w, "Stretches every diagonal. Off, only the rim changes.") + 8.0
+    }
+    if s.outer == .Hybrid {
+        s.edge = a.slide(mut y, x, w, "edge", "Top and bottom edge length", "How far the straight edges run before turning round", s.edge, upto(1.0))
+    }
+    s.range = a.slide(mut y, x, w, "range", "Full tilt at", "Lower this if the stick never reaches 100", s.range, stickshape_app.ui.Range { lo: 0.5, ..upto(1.0) })
+    y = a.head(x, y + 10.0, "Diagonal stability")
+    y = a.note(x, y - 4.0, w, "Changes the angle your diagonals come out at, for speedflips.") + 6.0
+    s.diag = a.slide(mut y, x, w, "diag", "Reach", "0 is off. 100 covers the whole stick, less only works near the rim", s.diag, upto(1.0))
+    if s.diag > 0.0 {
+        s.diag_angle = a.slide(mut y, x, w, "diag_angle", "Angle (°)", "What a 45° push becomes. Lower is closer to straight up and down", s.diag_angle, stickshape_app.ui.Range { lo: 35.0, hi: 55.0, step: 0.5, scale: 1.0 })
+    }
+    a.set_stick(s)
+    y
+}
+
+priv const TRIGGERS: [u16; 12] = [304, 305, 308, 307, 310, 311, 312, 313, 317, 318, 314, 315]
+
+priv fn App.edges_tab(mut a: App, x: f64, from: f64, w: f64) -> f64 {
+    let y = a.head(x, from, "Outer edges")
+    let s = a.stick()
+    s.edge_x = a.slide(mut y, x, w, "edge_x", "X width", "Left and right stay exactly horizontal, for stalls", s.edge_x, upto(0.5))
+    s.edge_up = a.slide(mut y, x, w, "edge_up", "Upper Y width", "Up stays exactly vertical", s.edge_up, upto(0.5))
+    s.edge_down = a.slide(mut y, x, w, "edge_down", "Lower Y width", "Down stays exactly vertical, for musty flicks", s.edge_down, upto(0.5))
+    s.edge_smooth = a.slide(mut y, x, w, "edge_smooth", "Edge smoothing", "0 is a clean step, 100 fades in from the middle line", s.edge_smooth, upto(1.0))
+    y = a.head(x, y + 10.0, "Timed outer edges")
+    y = a.note(x, y - 4.0, w, "Other widths for a moment after you press a button, such as jump.") + 4.0
+    s.timed = a.ui.check("timed", x, y, w, "Use timed edges", s.timed)
+    y = y + 34.0
+    if s.timed {
+        let names: Vec<str> = ["Cross", "Circle", "Square", "Triangle", "L1", "R1", "L2", "R2", "L3", "R3", "Share", "Options"]
+        let now: u64 = 0
+        for i in 0..12u64 { if TRIGGERS[i] == s.timed_button { now = i } }
+        a.ui.p.text("Button", x, y + 15.0, .Body, ink(stickshape_app.ui.INK), .Left, 0.0)
+        if a.ui.select("timed_button", at(x + w - 150.0, y, 150.0, 30.0), names, now) is .Some(i) { s.timed_button = TRIGGERS[i] }
+        y = y + 38.0
+        s.timed_ms = a.slide(mut y, x, w, "timed_ms", "Lasts (ms)", "", s.timed_ms.to_f64(), stickshape_app.ui.Range { lo: 10.0, hi: 1000.0, step: 10.0, scale: 1.0, places: 0 }).to_u32()
+        s.timed_x = a.slide(mut y, x, w, "timed_x", "X width", "0 keeps the normal width", s.timed_x, upto(0.5))
+        s.timed_up = a.slide(mut y, x, w, "timed_up", "Upper Y width", "", s.timed_up, upto(0.5))
+        s.timed_down = a.slide(mut y, x, w, "timed_down", "Lower Y width", "", s.timed_down, upto(0.5))
+    }
+    a.set_stick(s)
+    y
+}
+
+priv fn App.center_tab(mut a: App, x: f64, from: f64, w: f64) -> f64 {
+    let y = a.head(x, from, "Center deadzone")
+    let s = a.stick()
+    let center: u64 = match s.center { .None => 0, .Circle => 1, .Square => 2 }
+    if a.ui.pick("center", at(x, y, w, 32.0), ["None", "Circle", "Square"], center) is .Some(i) {
+        s.center = match i { 0 => .None, 1 => .Circle, _ => .Square }
+    }
+    y = y + 42.0
+    if s.center != .None { s.center_size = a.slide(mut y, x, w, "center_size", "Size", "", s.center_size, upto(0.5)) }
+    y = a.head(x, y + 10.0, "Cross or X deadzone")
+    let axial: u64 = match s.axial { .None => 0, .Cross => 1, .X => 2 }
+    if a.ui.pick("axial", at(x, y, w, 32.0), ["None", "Cross", "X"], axial) is .Some(i) {
+        s.axial = match i { 0 => .None, 1 => .Cross, _ => .X }
+    }
+    y = y + 42.0
+    if s.axial != .None {
+        let help = if s.axial == .X { "Holds the diagonals. It follows the diagonal angle" } else { "Holds the straight directions" }
+        s.axial_size = a.slide(mut y, x, w, "axial_size", "Size", help, s.axial_size, upto(0.5))
+    }
+    if s.center != .None || s.axial != .None {
+        y = a.head(x, y + 10.0, "Smoothing")
+        s.center_smooth = a.slide(mut y, x, w, "center_smooth", "Fade in", "0 responds at once, 100 fades in most gently", s.center_smooth, upto(1.0))
+    }
+    a.set_stick(s)
+    y
+}
+
+priv fn App.graph(mut a: App, b: stickshape_app.paint.Rect, was: stickshape.engine.Curve) -> stickshape.engine.Curve {
+    let c = was
+    let accent = ink(stickshape_app.ui.ACCENT)
+    let line = ink(stickshape_app.ui.LINE)
+    let at_x = b.x + 10.0
+    let at_y = b.y + b.h - 10.0
+    let w = b.w - 20.0
+    let h = b.h - 20.0
+    let ux = (a.ui.input.x - at_x) / w
+    let uy = (at_y - a.ui.input.y) / h
+    a.ui.p.block(b, 8.0, ink(stickshape_app.ui.BG))
+    for i in 0..=4u64 {
+        let t = i.to_f64() / 4.0
+        a.ui.p.line([pt(at_x + t * w, at_y), pt(at_x + t * w, at_y - h)], 1.0, line, false)
+        a.ui.p.line([pt(at_x, at_y - t * h), pt(at_x + w, at_y - t * h)], 1.0, line, false)
+    }
+
+    let near: Option<u64> = .None
+    let best = 14.0
+    for i in 0..c.n {
+        let dx = (c.x[i] - ux) * w
+        let dy = (c.y[i] - uy) * h
+        let d = std.f64.sqrt(dx * dx + dy * dy)
+        if d < best { best = d; near = .Some(i) }
+    }
+    if a.ui.over(b) {
+        if a.ui.input.pressed {
+            if near is .Some(i) {
+                a.ui.held = "curve/$i"
+            } else if c.n < stickshape.engine.CURVE_POINTS && ux > 0.03 && ux < 0.97 {
+                let i: u64 = 0
+                while i < c.n && c.x[i] < ux { i = i + 1 }
+                let k = c.n
+                while k > i { c.x[k] = c.x[k - 1]; c.y[k] = c.y[k - 1]; k = k - 1 }
+                c.x[i] = ux
+                c.y[i] = uy
+                c.n = c.n + 1
+                a.ui.held = "curve/$i"
+            }
+        }
+        if a.ui.input.right {
+            if near is .Some(i) {
+                for k in i..c.n - 1 { c.x[k] = c.x[k + 1]; c.y[k] = c.y[k + 1] }
+                c.n = c.n - 1
+            }
+        }
+    }
+    for i in 0..c.n {
+        if a.ui.held != "curve/$i" { continue }
+        let lo_x = if i > 0 { c.x[i - 1] + 0.03 } else { 0.03 }
+        let hi_x = if i + 1 < c.n { c.x[i + 1] - 0.03 } else { 0.97 }
+        let lo_y = if i > 0 { c.y[i - 1] } else { c.start }
+        let hi_y = if i + 1 < c.n { c.y[i + 1] } else { 1.0 }
+        c.x[i] = std.f64.clamp(ux, lo_x, std.f64.max(hi_x, lo_x))
+        c.y[i] = std.f64.clamp(uy, lo_y, std.f64.max(hi_y, lo_y))
+    }
+    c = c.clean()
+
+    let path: Vec<stickshape_app.paint.Pt> = []
+    for i in 0..=100u64 {
+        let t = i.to_f64() / 100.0
+        path.push(pt(at_x + t * w, at_y - c.at(t) * h))
+    }
+    a.ui.p.line(path, 2.0, accent, false)
+    for i in 0..c.n {
+        let big = a.ui.held == "curve/$i" || (near == .Some(i) && a.ui.over(b))
+        a.ui.p.disc(at_x + c.x[i] * w, at_y - c.y[i] * h, if big { 7.5 } else { 6.0 }, accent)
+    }
+    let raw = a.raw()
+    let thumb = a.fix().apply(raw.x, raw.y)
+    let tilt = std.f64.min(std.f64.sqrt(thumb.x * thumb.x + thumb.y * thumb.y) / a.stick().range, 1.0)
+    a.ui.p.disc(at_x + tilt * w, at_y - c.at(tilt) * h, 5.0, ink(stickshape_app.ui.RAW))
+    c
+}
+
+priv fn ready_made(points: [f64; 4]) -> stickshape.engine.Curve {
+    stickshape.engine.Curve { n: 2, x: [points[0], points[2], 0.0, 0.0, 0.0, 0.0], y: [points[1], points[3], 0.0, 0.0, 0.0, 0.0] }
+}
+
+priv fn App.response_tab(mut a: App, x: f64, from: f64, w: f64) -> f64 {
+    let y = a.head(x, from, "Response curve")
+    y = a.note(x, y - 4.0, w, "How far you push goes across, how far the game sees goes up.") + 4.0
+    let s = a.stick()
+    s.curve = a.graph(at(x, y, w, 230.0), s.curve)
+    y = a.note(x, y + 234.0, w, "Click to add a point, drag to move it, right-click to remove it.") + 6.0
+    let b = (w - 12.0) / 3.0
+    if a.ui.button("straight", at(x, y, b, 30.0), "Straight", false) { s.curve = stickshape.engine.Curve {} }
+    if a.ui.button("gentler", at(x + b + 6.0, y, b, 30.0), "Gentler", false) { s.curve = ready_made([0.35, 0.2, 0.7, 0.52]) }
+    if a.ui.button("quicker", at(x + 2.0 * b + 12.0, y, b, 30.0), "Quicker", false) { s.curve = ready_made([0.3, 0.45, 0.65, 0.8]) }
+    y = y + 42.0
+    s.curve.start = a.slide(mut y, x, w, "start", "Start at", "Skips a game's own deadzone. Leave it at 0 if the game has none", s.curve.start, upto(0.5))
+    s.curve = s.curve.clean()
+    y = a.head(x, y + 10.0, "Sensitivity")
+    s.sens_x = a.slide(mut y, x, w, "sens_x", "X sensitivity", "", s.sens_x, upto(2.0))
+    s.sens_y = a.slide(mut y, x, w, "sens_y", "Y sensitivity", "", s.sens_y, upto(2.0))
+    s.max_output = a.slide(mut y, x, w, "max_output", "Max output", "", s.max_output, stickshape_app.ui.Range { lo: 0.1, ..upto(1.0) })
+    s.invert_x = a.ui.check("invert_x", x, y, w / 2.0, "Invert X", s.invert_x)
+    s.invert_y = a.ui.check("invert_y", x + w / 2.0, y, w / 2.0, "Invert Y", s.invert_y)
+    a.set_stick(s)
+    y + 34.0
+}
+
+priv fn App.clean_tab(mut a: App, x: f64, from: f64, w: f64) -> f64 {
+    let which = if a.right { "right" } else { "left" }
+    let y = a.head(x, from, "Clean up the $which stick")
+    y = a.note(x, y - 4.0, w, "Measures where the stick rests and how far it reaches, and corrects")
+    y = a.note(x, y, w, "both. This belongs to your controller, so every profile uses it.") + 10.0
+    let done: Option<f64> = .None
+    let help = ""
+    let step = match a.measure {
+        .Idle => "",
+        .Rest { at: r } => {
+            done = .Some(r.count.to_f64() / stickshape.cleanup.RESTS.to_f64())
+            help = "Do it ${stickshape.cleanup.RESTS} times, in a new direction each time."
+            "Step 1 of 2: flick the stick and let go"
+        }
+        .Rim { at: m } => {
+            done = .Some(m.progress())
+            help = "Keep it pressed against the edge for about 3 slow turns."
+            "Step 2 of 2: roll the stick around its rim"
+        }
+    }
+    if done is .Some(t) {
+        a.ui.p.text(step, x, y + 10.0, .Bold, ink(stickshape_app.ui.INK), .Left, w)
+        y = a.note(x, y + 20.0, w, help) - 18.0
+        a.ui.p.block(at(x, y + 28.0, w, 8.0), 4.0, ink(stickshape_app.ui.LINE))
+        if t > 0.0 { a.ui.p.block(at(x, y + 28.0, w * t, 8.0), 4.0, ink(stickshape_app.ui.ACCENT)) }
+        if a.ui.button("stop", at(x, y + 50.0, 120.0, 32.0), "Cancel", false) { a.measure = .Idle }
+        return y + 92.0
+    }
+    let f = a.fix()
+    if a.ui.button("measure", at(x, y, 160.0, 32.0), if f.measured { "Measure again" } else { "Start measuring" }, false) && a.linked_up && a.now.connected {
+        a.measure = .Rest { at: stickshape.cleanup.Rest {} }
+    }
+    if f != (stickshape.engine.Fix {}) {
+        if a.ui.button("forget", at(x + 170.0, y, 160.0, 32.0), "Remove correction", false) { a.set_fix(stickshape.engine.Fix {}) }
+    }
+    y = y + 48.0
+    let off = std.f64.sqrt(f.rest_x * f.rest_x + f.rest_y * f.rest_y)
+    y = a.head(x, y, "Correction now")
+    if f == (stickshape.engine.Fix {}) { return a.note(x, y - 4.0, w, "None. The stick is used as the controller reports it.") }
+    a.ui.p.text("Resting point: ${pct(off)}% off-center", x, y + 6.0, .Body, ink(stickshape_app.ui.INK), .Left, w)
+    y = y + 24.0
+    if f.measured {
+        let low = 9.0
+        let high = 0.0
+        for r in f.rim { low = std.f64.min(low, r); high = std.f64.max(high, r) }
+        a.ui.p.text("Rim: reaches between ${pct(low)}% and ${pct(high)}%", x, y + 6.0, .Body, ink(stickshape_app.ui.INK), .Left, w)
+        y = y + 24.0
+    }
+    let suits = a.suits[if a.right { 1 } else { 0 }]
+    if suits > 0.0 {
+        let s = a.stick()
+        y = a.note(x, y + 8.0, w, "It doesn't always rest in the same place. A center deadzone of ${pct(suits)}%")
+        y = a.note(x, y, w, "covers that. This profile has ${if s.center == .None { "none" } else { "${pct(s.center_size)}%" }}.") + 6.0
+        if a.ui.button("suits", at(x, y, 160.0, 32.0), "Use ${pct(suits)}%", false) {
+            s.center_size = suits
+            if s.center == .None { s.center = .Circle }
+            a.set_stick(s)
+        }
+        y = y + 40.0
+    }
+    y
+}
+
+priv fn App.panel(mut a: App, x: f64, h: f64) {
+    let y = HEADER + MARGIN
+    let p = a.settings.profiles[a.profile].clone()
+    a.ui.p.text("Name", x, y + 15.0, .Body, ink(stickshape_app.ui.SOFT), .Left, 0.0)
+    if a.ui.entry("name", at(x + 60.0, y, PANEL - 60.0, 30.0), p.name, .Left, 40) is .Some(t) {
+        if !t.trim().is_empty() { a.settings.profiles[a.profile].name = t.trim() }
+    }
+    y = y + 38.0
+    a.ui.p.text("Game", x, y + 15.0, .Body, ink(stickshape_app.ui.SOFT), .Left, 0.0)
+    let items: Vec<str> = ["No game"]
+    let now: u64 = 0
+    for g in a.game_choices() {
+        if g == p.game { now = items.len() }
+        items.push(stickshape_app.games.label(g))
+    }
+    if a.ui.select("game", at(x + 60.0, y, PANEL - 60.0, 30.0), items, now) is .Some(i) {
+        let all = a.game_choices()
+        a.settings.profiles[a.profile].game = if i == 0 || i > all.len() { "" } else { all[i - 1].clone() }
+    }
+    y = y + 38.0
+    a.ui.p.text("Use it", x, y + 15.0, .Body, ink(stickshape_app.ui.SOFT), .Left, 0.0)
+    let mode: u64 = match p.mode { .Game => 0, .On => 1, .Off => 2 }
+    if a.ui.pick("use", at(x + 60.0, y, PANEL - 60.0, 30.0), ["With its game", "On", "Off"], mode) is .Some(i) {
+        a.settings.set_use(a.profile, match i { 0 => .Game, 1 => .On, _ => .Off })
+    }
+    y = y + 44.0
+    let tab: u64 = match a.tab { .Shape => 0, .Edges => 1, .Center => 2, .Response => 3, .Clean => 4 }
+    if a.ui.pick("tab", at(x, y, PANEL, 32.0), ["Shape", "Edges", "Center", "Response", "Clean up"], tab) is .Some(i) {
+        a.next_tab = match i { 0 => .Shape, 1 => .Edges, 2 => .Center, 3 => .Response, _ => .Clean }
+    }
+    y = y + 44.0
+
+    let view = at(x - 6.0, y, PANEL + 12.0, h - y - 8.0)
+    let most = std.f64.max(a.tall - view.h, 0.0)
+    if a.ui.over(view) { a.scroll = a.scroll - a.ui.input.wheel * 48.0 }
+    a.scroll = std.f64.clamp(a.scroll, 0.0, most)
+    a.ui.p.clip(.Some(view))
+    a.ui.window = .Some(view)
+    let w = PANEL - 14.0
+    let from = y + 4.0 - a.scroll
+    let end = match a.tab {
+        .Shape => a.shape_tab(x, from, w),
+        .Edges => a.edges_tab(x, from, w),
+        .Center => a.center_tab(x, from, w),
+        .Response => a.response_tab(x, from, w),
+        .Clean => a.clean_tab(x, from, w),
+    }
+    if a.tab != .Clean {
+        if a.ui.button("reset", at(x, end + 8.0, 160.0, 30.0), "Reset this stick", false) { a.set_stick(stickshape.engine.Stick {}) }
+        end = end + 44.0
+    }
+    a.tall = end + 8.0 - from
+    if a.ui.reveal is .Some(r) {
+        if r.y < view.y + 8.0 { a.scroll = a.scroll - (view.y + 8.0 - r.y) }
+        if r.y + r.h > view.y + view.h - 8.0 { a.scroll = a.scroll + (r.y + r.h - view.y - view.h + 8.0) }
+    }
+    a.ui.window = .None
+    a.ui.p.clip(.None)
+    if most > 0.0 {
+        let bar = view.h * view.h / a.tall
+        let top = view.y + (view.h - bar) * (std.f64.min(a.scroll, most) / most)
+        a.ui.p.block(at(x + PANEL - 2.0, top, 4.0, bar), 2.0, ink(stickshape_app.ui.LINE))
+    }
+}
+
+priv fn App.game_choices(a: App) -> Vec<str> {
+    let out: Vec<str> = [stickshape.game.ROCKET_LEAGUE]
+    let own = a.settings.profiles[a.profile].game.clone()
+    if !own.is_empty() && !out.contains(own) { out.push(own) }
+    for g in a.games { if !out.contains(g) { out.push(g.clone()) } }
+    out
+}
+
+pub fn App.offer_games(mut a: App) {
+    let items: Vec<str> = ["No game"]
+    for g in a.game_choices() { items.push(stickshape_app.games.label(g)) }
+    if a.ui.menu.take() is .Some(m) { a.ui.menu = .Some(stickshape_app.ui.Menu { id: m.id.clone(), at: m.at, items, note: "Start a game and it shows up here", pick: m.pick, fresh: m.fresh }) }
+}
+
+pub fn App.frame(mut a: App, k: f64, w: f64, h: f64, t_ms: u64) -> Scene {
+    a.ui.begin(k)
+    let before = a.settings.clone()
+    if a.ui.key(.Undo) { a.undo() }
+    a.header(w)
+    a.sidebar(h)
+    let mid = MARGIN + LEFT + MARGIN
+    let right = w - MARGIN - PANEL
+    let scene = a.stage(mid, right - MARGIN - mid, h, t_ms)
+    a.panel(right, h)
+    a.ui.end(h)
+
+    if a.settings.profiles[a.profile].linked {
+        let s = a.stick()
+        a.settings.profiles[a.profile].left = s
+        a.settings.profiles[a.profile].right = s
+    }
+    if a.past_ms == std.u64.MAX {
+        a.past_ms = 0
+    } else if a.settings != before {
+        // A drag is many small changes. Going back undoes all of it.
+        if t_ms > a.past_ms + 500 { a.past.push(before.clone()); if a.past.len() > 50 { let _ = try a.past.remove(0) } }
+        a.past_ms = t_ms
+        a.unsent = true
+    }
+    if a.next_profile != a.profile || a.next_right != a.right {
+        a.trail.clear()
+        a.timed_until = 0
+        if a.next_right != a.right { a.measure = .Idle }
+    }
+    if a.next_tab != a.tab { a.scroll = 0.0; if a.tab == .Clean { a.measure = .Idle } }
+    a.profile = a.next_profile
+    a.right = a.next_right
+    a.tab = a.next_tab
+    scene
+}

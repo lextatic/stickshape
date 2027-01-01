@@ -1,0 +1,274 @@
+namespace stickshape_app.ui
+
+@derive(Copy, Eq)
+pub enum Key { Tab, BackTab, Enter, Escape, Backspace, Left, Right, Up, Down, Undo }
+
+pub struct Input {
+    x: f64 = -1.0,
+    y: f64 = -1.0,
+    down: bool = false,
+    pressed: bool = false,
+    released: bool = false,
+    right: bool = false,
+    wheel: f64 = 0.0,
+    keys: Vec<Key> = [],
+    text: str = "",
+}
+
+pub fn Input.settle(mut i: Input) {
+    i.pressed = false
+    i.released = false
+    i.right = false
+    i.wheel = 0.0
+    i.keys.clear()
+    i.text = ""
+}
+
+pub struct Menu { id: str, at: stickshape_app.paint.Rect, items: Vec<str>, note: str = "", pick: u64, fresh: bool }
+
+pub const BG: u32 = 0x121715
+pub const CARD: u32 = 0x1b2220
+pub const RAISED: u32 = 0x26302d
+pub const INK: u32 = 0xe6ece9
+pub const SOFT: u32 = 0x97a5a0
+pub const LINE: u32 = 0x323d39
+pub const ACCENT: u32 = 0x4fcfa5
+pub const RAW: u32 = 0xf0a06a
+
+pub struct Ui {
+    p: stickshape_app.paint.Paint = stickshape_app.paint.Paint {},
+    input: Input = Input {},
+    held: str = "",
+    focus: str = "",
+    keyboard: bool = false,
+    order: Vec<str> = [],
+    typing: str = "",
+    typed: str = "",
+    menu: Option<Menu> = .None,
+    chosen: Option<(str, u64)> = .None,
+    window: Option<stickshape_app.paint.Rect> = .None,
+    reveal: Option<stickshape_app.paint.Rect> = .None,
+    moved: bool = false,
+}
+
+pub fn ink(hex: u32) -> stickshape_app.paint.Color { stickshape_app.paint.rgb(hex) }
+
+pub fn tidy(v: f64, places: u64) -> str {
+    let scale: f64 = 1.0
+    for _ in 0..places { scale = scale * 10.0 }
+    let n = std.f64.round(std.f64.abs(v) * scale).to_u64()
+    let sign = if v < 0.0 && n > 0 { "-" } else { "" }
+    let whole = n / scale.to_u64()
+    let rest = n % scale.to_u64()
+    if rest == 0 { return "$sign$whole" }
+    let digits = "$rest"
+    while digits.len() < places { digits = "0$digits" }
+    "$sign$whole.$digits"
+}
+
+pub fn Ui.begin(mut u: Ui, k: f64) {
+    u.p.begin(k)
+    u.order.clear()
+    u.window = .None
+    u.reveal = .None
+    if u.input.pressed { u.keyboard = false }
+}
+
+pub fn Ui.over(u: Ui, r: stickshape_app.paint.Rect) -> bool {
+    if u.menu.is_some() { return false }
+    if u.window is .Some(w) { if !w.has(u.input.x, u.input.y) { return false } }
+    r.has(u.input.x, u.input.y)
+}
+
+pub fn Ui.key(u: Ui, k: Key) -> bool { u.menu.is_none() && u.input.keys.contains(k) }
+
+priv fn Ui.reach(mut u: Ui, id: str, r: stickshape_app.paint.Rect) -> bool {
+    u.order.push(id.clone())
+    if u.input.pressed && u.over(r) { u.focus = id.clone() }
+    if u.focus != id { return false }
+    if u.moved { u.reveal = .Some(r) }
+    if u.keyboard { u.p.frame(r.grow(3.0), 8.0, 2.0, ink(ACCENT)) }
+    true
+}
+
+priv fn Ui.clicked(mut u: Ui, id: str, r: stickshape_app.paint.Rect) -> bool {
+    let focused = u.reach(id, r)
+    (u.input.pressed && u.over(r)) || (focused && u.typing.is_empty() && (u.key(.Enter) || u.input.text == " " && u.menu.is_none()))
+}
+
+pub fn Ui.button(mut u: Ui, id: str, r: stickshape_app.paint.Rect, label: str, on: bool) -> bool {
+    let hit = u.clicked(id, r)
+    let over = u.over(r)
+    u.p.block(r, 6.0, ink(if over { 0x303c38 } else { RAISED }))
+    u.p.frame(r, 6.0, if on { 1.5 } else { 1.0 }, ink(if on { ACCENT } else { LINE }))
+    u.p.text(label, r.x + r.w / 2.0, r.mid_y(), if on { .Bold } else { .Body }, ink(INK), .Center, r.w - 8.0)
+    hit
+}
+
+pub fn Ui.pick(mut u: Ui, id: str, r: stickshape_app.paint.Rect, labels: Vec<str>, now: u64) -> Option<u64> {
+    let gap = 6.0
+    let n = labels.len().to_f64()
+    let w = (r.w - gap * (n - 1.0)) / n
+    let out: Option<u64> = .None
+    for i in 0..labels.len() {
+        let b = stickshape_app.paint.Rect { x: r.x + (w + gap) * i.to_f64(), w, ..r }
+        if u.button("$id/$i", b, labels[i], i == now) { out = .Some(i) }
+    }
+    out
+}
+
+pub fn Ui.check(mut u: Ui, id: str, x: f64, y: f64, w: f64, label: str, on: bool) -> bool {
+    let r = stickshape_app.paint.Rect { x, y, w, h: 24.0 }
+    let hit = u.clicked(id, r)
+    let b = stickshape_app.paint.Rect { x, y: y + 4.0, w: 16.0, h: 16.0 }
+    u.p.block(b, 4.0, ink(if on { ACCENT } else { RAISED }))
+    if on {
+        u.p.line([
+            stickshape_app.paint.Pt { x: x + 3.8, y: y + 12.4 },
+            stickshape_app.paint.Pt { x: x + 6.8, y: y + 15.4 },
+            stickshape_app.paint.Pt { x: x + 12.4, y: y + 8.8 },
+        ], 2.0, ink(BG), false)
+    } else { u.p.frame(b, 4.0, 1.0, ink(SOFT)) }
+    u.p.text(label, x + 24.0, y + 12.0, .Body, ink(INK), .Left, w - 24.0)
+    if hit { !on } else { on }
+}
+
+pub fn Ui.entry(mut u: Ui, id: str, r: stickshape_app.paint.Rect, shown: str, align: stickshape_app.paint.Align, max: u64) -> Option<str> {
+    let focused = u.reach(id, r)
+    let over = u.over(r)
+    let out: Option<str> = .None
+    if u.typing == id {
+        let away = u.input.pressed && !over
+        if u.key(.Backspace) && !u.typed.is_empty() { u.typed = stickshape.settings.cut(u.typed, u.typed.len() - 1) }
+        u.typed = stickshape.settings.cut("${u.typed}${u.input.text}", max)
+        if u.key(.Escape) {
+            u.typing = ""
+        } else if away || !focused || u.key(.Enter) || u.key(.Tab) || u.key(.BackTab) {
+            u.typing = ""
+            if u.typed != shown { out = .Some(u.typed.clone()) }
+        }
+    } else if (u.input.pressed && over) || (focused && u.key(.Enter)) {
+        u.typing = id.clone()
+        u.typed = shown.clone()
+    } else if focused && !u.input.text.is_empty() && u.menu.is_none() {
+        u.typing = id.clone()
+        u.typed = u.input.text.clone()
+    }
+    let live = u.typing == id
+    u.p.block(r, 6.0, ink(BG))
+    u.p.frame(r, 6.0, if live { 1.5 } else { 1.0 }, ink(if live { ACCENT } else if over { SOFT } else { LINE }))
+    let text = if live { "${u.typed}|" } else if out is .Some(t) { t.clone() } else { shown.clone() }
+    let x = match align { .Left => r.x + 9.0, .Center => r.x + r.w / 2.0, .Right => r.x + r.w - 9.0 }
+    u.p.text(text, x, r.mid_y(), .Body, ink(INK), align, r.w - 14.0)
+    out
+}
+
+@derive(Copy)
+pub struct Range {
+    lo: f64,
+    hi: f64,
+    step: f64,
+    /// What 1 is shown as.
+    scale: f64 = 100.0,
+    places: u64 = 1,
+}
+
+pub fn Ui.slider(mut u: Ui, id: str, x: f64, y: f64, w: f64, label: str, v: f64, g: Range) -> f64 {
+    let out = v
+    u.p.text(label, x, y + 13.0, .Body, ink(INK), .Left, w - 80.0)
+    let box = stickshape_app.paint.Rect { x: x + w - 66.0, y, w: 66.0, h: 26.0 }
+    let bar = stickshape_app.paint.Rect { x, y: y + 28.0, w, h: 18.0 }
+    let focused = u.reach(id, bar)
+    if u.input.pressed && u.over(bar) { u.held = id.clone() }
+    if u.held == id {
+        let t = std.f64.clamp((u.input.x - x - 7.0) / (w - 14.0), 0.0, 1.0)
+        out = std.f64.round((g.lo + t * (g.hi - g.lo)) / g.step) * g.step
+    }
+    if focused && u.typing.is_empty() {
+        if u.key(.Left) || u.key(.Down) { out = out - g.step }
+        if u.key(.Right) || u.key(.Up) { out = out + g.step }
+    }
+    if u.entry("$id/n", box, tidy(v * g.scale, g.places), .Right, 8) is .Some(t) {
+        if (try std.num.parse_f64(t.trim())) is .Ok(n) { if std.f64.is_finite(n) { out = n / g.scale } }
+    }
+    out = std.f64.clamp(out, g.lo, g.hi)
+    let at = x + 7.0 + (out - g.lo) / (g.hi - g.lo) * (w - 14.0)
+    let mid = bar.mid_y()
+    u.p.block(stickshape_app.paint.Rect { x, y: mid - 2.0, w, h: 4.0 }, 2.0, ink(LINE))
+    u.p.block(stickshape_app.paint.Rect { x, y: mid - 2.0, w: at - x, h: 4.0 }, 2.0, ink(ACCENT))
+    u.p.disc(at, mid, if u.over(bar) || u.held == id { 8.0 } else { 7.0 }, ink(ACCENT))
+    out
+}
+
+pub fn Ui.select(mut u: Ui, id: str, r: stickshape_app.paint.Rect, items: Vec<str>, now: u64) -> Option<u64> {
+    let hit = u.clicked(id, r)
+    let over = u.over(r)
+    u.p.block(r, 6.0, ink(if over { 0x303c38 } else { RAISED }))
+    u.p.frame(r, 6.0, 1.0, ink(LINE))
+    if now < items.len() { u.p.text(items[now], r.x + 10.0, r.mid_y(), .Body, ink(INK), .Left, r.w - 36.0) }
+    let ax = r.x + r.w - 16.0
+    let ay = r.mid_y()
+    u.p.line([
+        stickshape_app.paint.Pt { x: ax - 4.0, y: ay - 2.0 }, stickshape_app.paint.Pt { x: ax, y: ay + 2.0 },
+        stickshape_app.paint.Pt { x: ax + 4.0, y: ay - 2.0 },
+    ], 1.5, ink(SOFT), false)
+    if hit { u.menu = .Some(Menu { id: id.clone(), at: r, items: items.clone(), pick: now, fresh: true }) }
+    if u.chosen is .Some(c) {
+        let (whose, which) = c
+        if whose == id { let got = which; u.chosen = .None; return .Some(got) }
+    }
+    .None
+}
+
+/// Draws the open list over everything else. Call it last. `bottom` is the lower end of the window.
+priv fn Ui.drop(mut u: Ui, bottom: f64) {
+    let .Some(m) = u.menu.clone() else { return }
+    let row = 28.0
+    let n = m.items.len()
+    let h = n.to_f64() * row + (if m.note.is_empty() { 8.0 } else { 34.0 })
+    let below = m.at.y + m.at.h + 4.0
+    let top = if below + h > bottom { std.f64.max(m.at.y - h - 4.0, 4.0) } else { below }
+    let area = stickshape_app.paint.Rect { x: m.at.x, y: top, w: m.at.w, h }
+    u.p.block(area.grow(1.0), 9.0, ink(LINE))
+    u.p.block(area, 8.0, ink(CARD))
+    let pick = m.pick
+    let done = false
+    for i in 0..n {
+        let r = stickshape_app.paint.Rect { x: area.x + 4.0, y: top + 4.0 + i.to_f64() * row, w: area.w - 8.0, h: row }
+        if r.has(u.input.x, u.input.y) && !u.keyboard { pick = i }
+        if i == pick { u.p.block(r, 5.0, ink(RAISED)) }
+        u.p.text(m.items[i], r.x + 8.0, r.mid_y(), .Body, ink(INK), .Left, r.w - 16.0)
+    }
+    u.p.text(m.note, area.x + 12.0, top + h - 17.0, .Small, ink(SOFT), .Left, area.w - 24.0)
+    if !m.fresh {
+        for k in u.input.keys {
+            if k == .Down && pick + 1 < n { pick = pick + 1 }
+            if k == .Up && pick > 0 { pick = pick - 1 }
+            if k == .Escape || k == .Tab { done = true }
+            if k == .Enter { u.chosen = .Some((m.id.clone(), pick)); done = true }
+        }
+        if u.input.pressed {
+            if area.has(u.input.x, u.input.y) && u.input.y < top + 4.0 + n.to_f64() * row { u.chosen = .Some((m.id.clone(), pick)) }
+            done = true
+        }
+    }
+    u.menu = if done { .None } else { .Some(Menu { id: m.id.clone(), at: m.at, items: m.items.clone(), note: m.note.clone(), pick, fresh: false }) }
+}
+
+pub fn Ui.end(mut u: Ui, bottom: f64) {
+    u.moved = false
+    let step: u64 = if u.key(.Tab) { 1 } else if u.key(.BackTab) { u.order.len() - 1 } else { 0 }
+    if step != 0 && u.order.len() > 0 {
+        let at: u64 = if u.key(.Tab) { u.order.len() - 1 } else { 0 }
+        for i in 0..u.order.len() { if u.order[i] == u.focus { at = i } }
+        u.focus = u.order[(at + step) % u.order.len()].clone()
+        u.keyboard = true
+        u.moved = true
+    }
+    u.drop(bottom)
+    if u.input.released || !u.input.down { u.held = "" }
+}
+
+test "numbers are shown without spare zeros" {
+    assert tidy(19.0, 1) == "19" && tidy(13.54, 1) == "13.5" && tidy(-0.04, 1) == "0" && tidy(-2.05, 2) == "-2.05" && tidy(99.96, 1) == "100"
+}

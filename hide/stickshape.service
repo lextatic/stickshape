@@ -1,0 +1,18 @@
+[Unit]
+Description=Stickshape controller tuning
+# Creating the virtual controller only works once someone has logged in, so keep trying.
+StartLimitIntervalSec=0
+
+[Service]
+User=@USER@
+SupplementaryGroups=input
+ExecStart=/var/lib/stickshape/stickshape run
+Restart=always
+RestartSec=2
+LimitRTPRIO=10
+MemorySwapMax=0
+NoNewPrivileges=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

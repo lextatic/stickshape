@@ -1,0 +1,104 @@
+namespace stickshape_app.sdl
+
+@repr(transparent) @derive(Copy, Eq) pub struct Window { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq) pub struct Renderer { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq) pub struct Texture { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq) pub struct Surface { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq) pub struct Font { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq) pub struct Engine { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq) pub struct Text { priv raw: u64 }
+
+@repr(C) @derive(Copy)
+pub struct Vertex { x: f32, y: f32, r: f32, g: f32, b: f32, a: f32, u: f32 = 0.0, v: f32 = 0.0 }
+
+@repr(C) @derive(Copy)
+pub struct Rect { x: i32, y: i32, w: i32, h: i32 }
+
+@repr(C) @derive(Copy)
+pub struct FRect { x: f32, y: f32, w: f32, h: f32 }
+
+/// SDL_Event. What `a` to `e` mean depends on `kind`.
+@repr(C) @derive(Copy)
+pub struct Event {
+    kind: u32 = 0,
+    reserved: u32 = 0,
+    time: u64 = 0,
+    window: u32 = 0,
+    which: u32 = 0,
+    a: u32 = 0,
+    b: u32 = 0,
+    c: u32 = 0,
+    d: u32 = 0,
+    rest: [u64; 11] = [0; 11],
+}
+
+pub const QUIT: u32 = 0x100
+pub const KEY_DOWN: u32 = 0x300
+pub const TEXT_INPUT: u32 = 0x303
+pub const MOUSE_MOTION: u32 = 0x400
+pub const MOUSE_DOWN: u32 = 0x401
+pub const MOUSE_UP: u32 = 0x402
+pub const MOUSE_WHEEL: u32 = 0x403
+
+pub const INIT_VIDEO: u32 = 0x20
+pub const RESIZABLE: u64 = 0x20
+pub const HIGH_DENSITY: u64 = 0x2000
+pub const MINIMIZED: u64 = 0x40
+pub const OCCLUDED: u64 = 0x4
+pub const RGBA: u32 = 0x16762004
+pub const BLEND: u32 = 1
+
+pub fn c_text(text: str) -> Vec<u8> {
+    let out = std.bytes.of_str(text)
+    out.push(0)
+    out
+}
+
+pub extern service Sdl {
+    fn hint(name: std.ffi.CStr, value: std.ffi.CStr) -> bool = "SDL_SetHint";
+    fn metadata(name: std.ffi.CStr, version: std.ffi.CStr, id: std.ffi.CStr) -> bool = "SDL_SetAppMetadata";
+    fn init(flags: u32) -> bool = "SDL_Init";
+    fn quit() = "SDL_Quit";
+    fn window(title: std.ffi.CStr, w: i32, h: i32, flags: u64) -> Option<Window> = "SDL_CreateWindow";
+    fn min_size(w: Window, x: i32, y: i32) -> bool = "SDL_SetWindowMinimumSize";
+    fn resize(w: Window, x: i32, y: i32) -> bool = "SDL_SetWindowSize";
+    fn window_flags(w: Window) -> u64 = "SDL_GetWindowFlags";
+    fn scale(w: Window) -> f32 = "SDL_GetWindowDisplayScale";
+    fn density(w: Window) -> f32 = "SDL_GetWindowPixelDensity";
+    fn start_text(w: Window) -> bool = "SDL_StartTextInput";
+    fn stop_text(w: Window) -> bool = "SDL_StopTextInput";
+    fn renderer(w: Window, name: Option<std.ffi.CStr>) -> Option<Renderer> = "SDL_CreateRenderer";
+    fn vsync(r: Renderer, on: i32) -> bool = "SDL_SetRenderVSync";
+    fn output_size(r: Renderer, mut w: i32, mut h: i32) -> bool = "SDL_GetRenderOutputSize";
+    fn color(r: Renderer, cr: f32, cg: f32, cb: f32, ca: f32) -> bool = "SDL_SetRenderDrawColorFloat";
+    fn clear(r: Renderer) -> bool = "SDL_RenderClear";
+    fn present(r: Renderer) -> bool = "SDL_RenderPresent";
+    fn blend(r: Renderer, mode: u32) -> bool = "SDL_SetRenderDrawBlendMode";
+    fn clip(r: Renderer, @ptr rect: Option<[Rect]>) -> bool = "SDL_SetRenderClipRect";
+    fn geometry(r: Renderer, tex: Option<Texture>, @ptr v: [Vertex], n: i32, @ptr ix: [i32], ni: i32) -> bool = "SDL_RenderGeometry";
+    fn texture(r: Renderer, format: u32, access: i32, w: i32, h: i32) -> Option<Texture> = "SDL_CreateTexture";
+    fn destroy_texture(t: Texture) = "SDL_DestroyTexture";
+    fn texture_blend(t: Texture, mode: u32) -> bool = "SDL_SetTextureBlendMode";
+    fn update(t: Texture, @ptr rect: Option<[Rect]>, @ptr pixels: [u8], pitch: i32) -> bool = "SDL_UpdateTexture";
+    fn draw(r: Renderer, t: Texture, @ptr from: Option<[FRect]>, @ptr to: Option<[FRect]>) -> bool = "SDL_RenderTexture";
+    fn read(r: Renderer, @ptr rect: Option<[Rect]>) -> Option<Surface> = "SDL_RenderReadPixels";
+    fn save_png(s: Surface, @ptr path: [u8]) -> bool = "SDL_SavePNG";
+    fn destroy_surface(s: Surface) = "SDL_DestroySurface";
+    fn poll(mut e: Event) -> bool = "SDL_PollEvent";
+    fn wait(mut e: Event, ms: i32) -> bool = "SDL_WaitEventTimeout";
+    fn delay(ms: u32) = "SDL_Delay";
+    /// Copies the text of an event. `from` is the address SDL put in the event.
+    fn copy_text(@ptr mut to: [u8], from: u64, max: u64) -> u64 = "SDL_strlcpy";
+}
+
+pub extern service Ttf {
+    fn init() -> bool = "TTF_Init";
+    fn open(@ptr path: [u8], size: f32) -> Option<Font> = "TTF_OpenFont";
+    fn set_size(f: Font, size: f32) -> bool = "TTF_SetFontSize";
+    fn engine(r: Renderer) -> Option<Engine> = "TTF_CreateRendererTextEngine";
+    fn text(e: Engine, f: Font, @ptr s: [u8], n: u64) -> Option<Text> = "TTF_CreateText";
+    fn size(t: Text, mut w: i32, mut h: i32) -> bool = "TTF_GetTextSize";
+    fn color(t: Text, r: f32, g: f32, b: f32, a: f32) -> bool = "TTF_SetTextColorFloat";
+    fn draw(t: Text, x: f32, y: f32) -> bool = "TTF_DrawRendererText";
+    fn destroy(t: Text) = "TTF_DestroyText";
+}

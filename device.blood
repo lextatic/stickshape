@@ -1,0 +1,306 @@
+namespace stickshape.device
+
+@derive(Copy)
+@repr(C)
+pub struct AbsInfo { value: i32 = 0, min: i32 = 0, max: i32 = 0, fuzz: i32 = 0, flat: i32 = 0, res: i32 = 0 }
+
+@derive(Copy)
+@repr(C)
+priv struct AbsSetup { code: u16, pad: u16, info: AbsInfo }
+
+@derive(Copy)
+@repr(C)
+pub struct InputId { bus: u16 = 0, vendor: u16 = 0, product: u16 = 0, version: u16 = 0 }
+
+@derive(Copy)
+@repr(C)
+priv struct DevSetup { id: InputId, name: [u8; 80], ff_max: u32 }
+
+@derive(Copy)
+@repr(C)
+pub struct Event { sec: i64 = 0, usec: i64 = 0, kind: u16 = 0, code: u16 = 0, value: i32 = 0 }
+
+pub const EVENT_BYTES: u64 = 24
+pub const BATCH: u64 = 64
+
+@derive(Copy)
+@repr(C)
+pub struct Events { items: [Event; 64] }
+
+@derive(Copy)
+@repr(C)
+pub struct Bits96 { bytes: [u8; 96] }
+
+@derive(Copy)
+@repr(C)
+priv struct Name { bytes: [u8; 128] }
+
+/// `struct ff_effect`, with the rumble arm of its union spelled out.
+@derive(Copy)
+@repr(C)
+pub struct Effect {
+    kind: u16, id: i16, direction: u16, trigger_button: u16, trigger_interval: u16,
+    length: u16, delay: u16, pad: u16, strong: u16, weak: u16, rest: [u8; 28],
+}
+
+@derive(Copy)
+@repr(C)
+priv struct Upload { request: u32, result: i32, effect: Effect, old: Effect }
+
+@derive(Copy)
+@repr(C)
+priv struct Erase { request: u32, result: i32, effect: u32 }
+
+@derive(Copy)
+@repr(C)
+pub struct Priority { level: i32 }
+
+pub shareable extern service Sys {
+    fn schedule(thread: i32, policy: i32, p: Priority) -> i32 = "sched_setscheduler";
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    fn close(fd: i32) -> i32 = "close";
+    fn read_events(fd: i32, mut e: Events, bytes: u64) -> i64 fails { std.os.Errno } = "read";
+    fn write_events(fd: i32, e: Events, bytes: u64) -> i64 fails { std.os.Errno } = "write";
+    fn poll(mut fds: std.os.PollBatch, n: std.ffi.CNfds, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn ctl_int(fd: i32, req: u64, ...arg: u64) -> i32 fails { std.os.Errno } = "ioctl";
+    fn ctl_abs(fd: i32, req: u64, ...mut a: AbsInfo) -> i32 fails { std.os.Errno } = "ioctl";
+    fn ctl_id(fd: i32, req: u64, ...mut a: InputId) -> i32 fails { std.os.Errno } = "ioctl";
+    fn ctl_name(fd: i32, req: u64, ...mut a: Name) -> i32 fails { std.os.Errno } = "ioctl";
+    fn ctl_bits(fd: i32, req: u64, ...mut a: Bits96) -> i32 fails { std.os.Errno } = "ioctl";
+    fn ctl_abs_setup(fd: i32, req: u64, ...mut a: AbsSetup) -> i32 fails { std.os.Errno } = "ioctl";
+    fn ctl_dev_setup(fd: i32, req: u64, ...mut a: DevSetup) -> i32 fails { std.os.Errno } = "ioctl";
+    fn ctl_effect(fd: i32, req: u64, ...mut a: Effect) -> i32 fails { std.os.Errno } = "ioctl";
+    fn ctl_upload(fd: i32, req: u64, ...mut a: Upload) -> i32 fails { std.os.Errno } = "ioctl";
+    fn ctl_erase(fd: i32, req: u64, ...mut a: Erase) -> i32 fails { std.os.Errno } = "ioctl";
+}
+
+/// SCHED_FIFO, and SCHED_RESET_ON_FORK so that no other thread picks it up.
+priv const FIFO_HERE_ONLY: i32 = 0x40000001
+
+/// Real-time priority for the calling thread, where the system allows it.
+pub fn go_first() needs { Sys } { let _ = Sys.schedule(0, FIFO_HERE_ONLY, Priority { level: 10 }) }
+
+pub const O_RDWR_NONBLOCK_CLOEXEC: i32 = 0x80802
+
+pub const EV_SYN: u16 = 0
+pub const EV_KEY: u16 = 1
+pub const EV_ABS: u16 = 3
+pub const EV_FF: u16 = 0x15
+pub const EV_UINPUT: u16 = 0x101
+pub const SYN_REPORT: u16 = 0
+pub const SYN_DROPPED: u16 = 3
+
+priv const EVIOCGID: u64 = 0x80084502
+priv const EVIOCGNAME: u64 = 0x80804506
+priv const EVIOCGKEY: u64 = 0x80604518
+priv const EVIOCGABS: u64 = 0x80184540
+priv const EVIOCGRAB: u64 = 0x40044590
+priv const EVIOCSFF: u64 = 0x40304580
+priv const EVIOCRMFF: u64 = 0x40044581
+priv const UI_DEV_CREATE: u64 = 0x5501
+priv const UI_DEV_SETUP: u64 = 0x405c5503
+priv const UI_ABS_SETUP: u64 = 0x401c5504
+priv const UI_SET_EVBIT: u64 = 0x40045564
+priv const UI_SET_KEYBIT: u64 = 0x40045565
+priv const UI_SET_ABSBIT: u64 = 0x40045567
+priv const UI_SET_FFBIT: u64 = 0x4004556b
+priv const UI_BEGIN_FF_UPLOAD: u64 = 0xc06855c8
+priv const UI_END_FF_UPLOAD: u64 = 0x406855c9
+priv const UI_BEGIN_FF_ERASE: u64 = 0xc00c55ca
+priv const UI_END_FF_ERASE: u64 = 0x400c55cb
+priv const FF_RUMBLE: u64 = 0x50
+
+/// South, east, north, west, shoulders, select, start, guide, stick clicks.
+pub const PAD_KEYS: [u16; 11] = [304, 305, 307, 308, 310, 311, 314, 315, 316, 317, 318]
+/// Left stick, left trigger, right stick, right trigger, d-pad.
+pub const PAD_AXES: [u16; 8] = [0, 1, 2, 3, 4, 5, 16, 17]
+pub const EFFECTS: u64 = 16
+
+priv fn holds(list: [u16], x: u16) -> bool {
+    for v in list { if v == x { return true } }
+    false
+}
+
+/// The Xbox button for a PlayStation button, or `.None` for one an Xbox pad doesn't have.
+///
+/// The two Linux drivers disagree on the top and left buttons: PlayStation reports triangle as 307
+/// and square as 308, while Xbox reports X (left) as 307 and Y (top) as 308. L2 and R2 also report a
+/// click (312, 313), which Xbox pads only have as an axis.
+pub fn xbox_key(code: u16) -> Option<u16> {
+    if code == 307 { return .Some(308) }
+    if code == 308 { return .Some(307) }
+    if holds(PAD_KEYS, code) { .Some(code) } else { .None }
+}
+
+/// Sony DualShock 4 (two revisions and the USB dongle), DualSense and DualSense Edge.
+pub fn supported(id: InputId) -> bool {
+    let products: [u16; 5] = [0x05c4, 0x09cc, 0x0ba0, 0x0ce6, 0x0df2]
+    id.vendor == 0x054c && holds(products, id.product)
+}
+
+pub struct Found { path: str, name: str, id: InputId }
+
+priv fn open_path(path: str) -> i32 needs { Sys } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+        Sys.open(c, O_RDWR_NONBLOCK_CLOEXEC, 0)?
+    }
+}
+
+priv fn describe(fd: i32, path: str) -> Found needs { Sys } fails { std.os.Errno } {
+    let id = InputId {}
+    let _ = Sys.ctl_id(fd, EVIOCGID, mut id)?
+    let raw = Name { bytes: [0; 128] }
+    let _ = Sys.ctl_name(fd, EVIOCGNAME, mut raw)?
+    let text = std.bytes.Bytes.new()
+    for b in raw.bytes {
+        if b == 0 { break }
+        text.push_byte(b)
+    }
+    let name = text.to_str() ?? "unnamed"
+    Found { path: path.clone(), name, id }
+}
+
+/// Every supported pad that is plugged in. One pad shows up as three input devices, so its motion
+/// sensors and touchpad are left out.
+pub fn find_pads() -> Vec<Found> needs { Sys } {
+    let out: Vec<Found> = []
+    for i in 0..512u64 {
+        let path = "/dev/input/event$i"
+        let fd = open_path(path) ?? -1
+        if fd < 0 { continue }
+        let found = try describe(fd, path)
+        let _ = Sys.close(fd)
+        if found is .Ok(f) {
+            if supported(f.id) && !f.name.contains("Motion Sensors") && !f.name.contains("Touchpad") {
+                out.push(Found { path: f.path.clone(), name: f.name.clone(), id: f.id })
+            }
+        }
+    }
+    out
+}
+
+/// A real pad, held so that nothing else receives its evdev input.
+pub struct Pad { fd: i32, axes: [AbsInfo; 8] }
+
+pub fn Pad.open(path: str) -> Pad needs { Sys } fails { std.os.Errno } {
+    let fd = open_path(path)?
+    errdefer Sys.close(fd)
+    let axes: [AbsInfo; 8] = [AbsInfo {}; 8]
+    for i in 0..8u64 {
+        let a = AbsInfo {}
+        let _ = Sys.ctl_abs(fd, EVIOCGABS + PAD_AXES[i].to_u64(), mut a)?
+        axes[i] = a
+    }
+    let _ = Sys.ctl_int(fd, EVIOCGRAB, 1)?
+    Pad { fd, axes }
+}
+
+pub fn Pad.close(move p: Pad) needs { Sys } { let _ = Sys.close(p.fd) }
+
+pub fn Pad.refresh(mut p: Pad) needs { Sys } fails { std.os.Errno } {
+    for i in 0..8u64 {
+        let a = AbsInfo {}
+        let _ = Sys.ctl_abs(p.fd, EVIOCGABS + PAD_AXES[i].to_u64(), mut a)?
+        p.axes[i] = a
+    }
+}
+
+pub fn Pad.keys(p: Pad) -> Bits96 needs { Sys } fails { std.os.Errno } {
+    let bits = Bits96 { bytes: [0; 96] }
+    let _ = Sys.ctl_bits(p.fd, EVIOCGKEY, mut bits)?
+    bits
+}
+
+pub fn Bits96.has(b: Bits96, code: u16) -> bool {
+    let c = code.to_u64()
+    (b.bytes[c / 8].to_u64() >> (c % 8)) & 1 == 1
+}
+
+pub fn unit(a: AbsInfo) -> f64 {
+    let half = (a.max.to_f64() - a.min.to_f64()) / 2.0
+    if half <= 0.0 { return 0.0 }
+    std.f64.clamp((a.value.to_f64() - a.min.to_f64()) / half - 1.0, -1.0, 1.0)
+}
+
+/// The virtual pad's stick range is -32767..32767, so both directions are equally long.
+pub fn to_axis(v: f64) -> i32 { std.f64.round(std.f64.clamp(v, -1.0, 1.0) * 32767.0).to_i32() }
+
+pub struct Virtual { fd: i32, real_effect: [i16; 16] }
+
+/// Creates the pad games will see. `test_id` gives it an ID no game or driver knows.
+pub fn Virtual.create(test_id: bool) -> Virtual needs { Sys } fails { std.os.Errno } {
+    let fd = Sys.open(c"/dev/uinput", O_RDWR_NONBLOCK_CLOEXEC, 0)?
+    errdefer Sys.close(fd)
+    let _ = Sys.ctl_int(fd, UI_SET_EVBIT, EV_KEY.to_u64())?
+    for k in PAD_KEYS { let _ = Sys.ctl_int(fd, UI_SET_KEYBIT, k.to_u64())? }
+    let _ = Sys.ctl_int(fd, UI_SET_EVBIT, EV_ABS.to_u64())?
+    for code in PAD_AXES {
+        let info: AbsInfo = if code == 2 || code == 5 {
+            AbsInfo { max: 255 }
+        } else if code >= 16 {
+            AbsInfo { min: -1, max: 1 }
+        } else {
+            AbsInfo { min: -32768, max: 32767 }
+        }
+        let _ = Sys.ctl_int(fd, UI_SET_ABSBIT, code.to_u64())?
+        let setup = AbsSetup { code, pad: 0, info }
+        let _ = Sys.ctl_abs_setup(fd, UI_ABS_SETUP, mut setup)?
+    }
+    let _ = Sys.ctl_int(fd, UI_SET_EVBIT, EV_FF.to_u64())?
+    let _ = Sys.ctl_int(fd, UI_SET_FFBIT, FF_RUMBLE)?
+
+    let label = if test_id { "stickshape test pad" } else { "Microsoft X-Box 360 pad" }
+    let name: [u8; 80] = [0; 80]
+    for i in 0..label.len() { name[i] = label.byte(i) }
+    let id = if test_id {
+        InputId { bus: 3, vendor: 0x1209, product: 0x0002, version: 1 }
+    } else {
+        InputId { bus: 3, vendor: 0x045e, product: 0x028e, version: 0x110 }
+    }
+    let setup = DevSetup { id, name, ff_max: EFFECTS.to_u32() }
+    let _ = Sys.ctl_dev_setup(fd, UI_DEV_SETUP, mut setup)?
+    let _ = Sys.ctl_int(fd, UI_DEV_CREATE, 0)?
+    Virtual { fd, real_effect: [-1; 16] }
+}
+
+pub fn Virtual.close(move v: Virtual) needs { Sys } { let _ = Sys.close(v.fd) }
+
+/// Rumble a game uploads to the virtual pad goes on to the real one. `pad_fd` is -1 when no pad is
+/// connected; the game is still answered, because it waits for the answer.
+pub fn Virtual.rumble(mut v: Virtual, e: Event, pad_fd: i32) needs { Sys } fails { std.os.Errno } {
+    if e.kind == EV_UINPUT && e.code == 1 {
+        let none = Effect {
+            kind: 0, id: 0, direction: 0, trigger_button: 0, trigger_interval: 0,
+            length: 0, delay: 0, pad: 0, strong: 0, weak: 0, rest: [0; 28],
+        }
+        let up = Upload { request: e.value.to_u32(), result: 0, effect: none, old: none }
+        let _ = Sys.ctl_upload(v.fd, UI_BEGIN_FF_UPLOAD, mut up)?
+        let slot = up.effect.id.to_u64()
+        if pad_fd >= 0 && slot < EFFECTS {
+            let mine = up.effect
+            mine.id = v.real_effect[slot]
+            let sent = Sys.ctl_effect(pad_fd, EVIOCSFF, mut mine) ?? -1
+            if sent >= 0 { v.real_effect[slot] = mine.id }
+        }
+        let _ = Sys.ctl_upload(v.fd, UI_END_FF_UPLOAD, mut up)?
+    } else if e.kind == EV_UINPUT && e.code == 2 {
+        let er = Erase { request: e.value.to_u32(), result: 0, effect: 0 }
+        let _ = Sys.ctl_erase(v.fd, UI_BEGIN_FF_ERASE, mut er)?
+        let slot = er.effect.to_u64()
+        if slot < EFFECTS {
+            if pad_fd >= 0 && v.real_effect[slot] >= 0 {
+                let _ = Sys.ctl_int(pad_fd, EVIOCRMFF, v.real_effect[slot].to_u64()) ?? 0
+            }
+            v.real_effect[slot] = -1
+        }
+        let _ = Sys.ctl_erase(v.fd, UI_END_FF_ERASE, mut er)?
+    } else if e.kind == EV_FF && pad_fd >= 0 && e.code.to_u64() < EFFECTS {
+        let id = v.real_effect[e.code.to_u64()]
+        if id >= 0 {
+            let play = Events { items: [Event {}; 64] }
+            play.items[0] = Event { kind: EV_FF, code: id.to_u16(), value: e.value }
+            let _ = Sys.write_events(pad_fd, play, EVENT_BYTES) ?? 0
+        }
+    }
+}

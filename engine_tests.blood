@@ -1,0 +1,299 @@
+namespace stickshape.engine
+
+priv fn plain(outer: Outer) -> Stick {
+    Stick { outer, center: .None }
+}
+
+priv fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.000001 }
+
+priv fn at_rim(s: Stick, degrees: f64) -> Vec2 {
+    let a = degrees * 3.141592653589793 / 180.0
+    s.apply(std.f64.cos(a), std.f64.sin(a))
+}
+
+priv fn size(v: Vec2) -> f64 { std.f64.sqrt(v.x * v.x + v.y * v.y) }
+
+test "raw passes the stick through" {
+    let o = plain(.Raw).apply(0.3, -0.8)
+    assert near(o.x, 0.3) && near(o.y, -0.8)
+}
+
+test "off changes nothing at all" {
+    for x in [-1.0f64, -0.031, 0.0, 0.004, 0.77, 1.0] { for y in [-1.0f64, 0.012, 0.9] {
+        assert Stick.off().apply(x, y) == Vec2 { x, y }
+    } }
+}
+
+test "circle trims a rim that bulges, and leaves the inside alone" {
+    let o = plain(.Circle).apply(0.8, 0.8)
+    assert near(size(o), 1.0) && near(o.x, o.y)
+    let i = plain(.Circle).apply(0.3, 0.4)
+    assert near(i.x, 0.3) && near(i.y, 0.4)
+}
+
+test "square reaches the corner and keeps the straight directions" {
+    let c = at_rim(plain(.Square), 45.0)
+    assert near(c.x, 1.0) && near(c.y, 1.0)
+    let e = at_rim(plain(.Square), 0.0)
+    assert near(e.x, 1.0) && near(e.y, 0.0)
+}
+
+test "hybrid has a flat top and bottom, round sides, and round corners past the edge length" {
+    let s = Stick { edge: 0.5, ..plain(.Hybrid) }
+    assert near(at_rim(s, 270.0).y, -1.0) && near(at_rim(s, 70.0).y, 1.0)
+    assert near(size(at_rim(s, 0.0)), 1.0) && near(size(at_rim(s, 20.0)), 1.0) && near(size(at_rim(s, 50.0)), 1.0)
+}
+
+priv fn close(o: Vec2, x: f64, y: f64) -> bool { std.f64.abs(o.x - x) < 0.0009 && std.f64.abs(o.y - y) < 0.0009 }
+
+/// Raw and output positions shown on screen in HybriDynamiX's "The Truth about Deadzone Shapes".
+test "outer shapes match the readouts in their video" {
+    let classic = Stick { classic: true, ..plain(.Square) }
+    assert close(classic.apply(-0.56522, 0.43874), -0.71551, 0.55540)
+    assert close(classic.apply(-0.00395, 0.00395), -0.00559, 0.00559)
+    let square = plain(.Square)
+    assert close(square.apply(0.68379, -0.66008), 0.68379, -0.66008)
+    assert close(square.apply(0.80237, -0.52569), 0.80237, -0.52569)
+    assert close(square.apply(0.57312, -0.88933), 0.64444, -1.0)
+    let hybrid = plain(.Hybrid)
+    assert close(hybrid.apply(-0.77866, 0.78656), -0.98995, 1.0)
+    assert close(hybrid.apply(-0.66798, 0.88933), -0.75111, 1.0)
+    assert close(hybrid.apply(-0.50198, -0.94466), -0.53138, -1.0)
+    assert close(hybrid.apply(-0.95257, -0.54150), -0.86935, -0.49420)
+    assert close(hybrid.apply(-0.87352, 0.68379), -0.78743, 0.61640)
+}
+
+test "smoothing matches the readouts in their video" {
+    let cross = Stick { axial: .Cross, axial_size: 0.15, ..plain(.Raw) }
+    let c59 = Stick { center_smooth: 0.59, ..cross }
+    assert close(c59.apply(-1.0, 0.05138), -1.0, 0.00396)
+    assert close(c59.apply(-1.0, 0.08300), -1.0, 0.03716)
+    assert close(c59.apply(-1.0, 0.09881), -1.0, 0.06687)
+    assert close(c59.apply(-1.0, 0.12253), -1.0, 0.11379)
+    assert close(c59.apply(-1.0, 0.16206), -1.0, 0.16206)
+    let c33 = Stick { center_smooth: 0.33, ..cross }
+    assert close(c33.apply(-1.0, -0.12253), -1.0, -0.10030)
+    let c20 = Stick { center_smooth: 0.2, axial_size: 0.064, ..cross }
+    assert close(c20.apply(-0.02767, 0.01186), -0.01037, 0.00056)
+    let e66 = Stick { edge_x: 0.5, edge_up: 0.488, edge_smooth: 0.66, ..plain(.Raw) }
+    assert std.f64.abs(e66.apply(-1.0, 0.39921).y - 0.33121) < 0.0001
+    assert std.f64.abs(e66.apply(-1.0, 0.42292).y - 0.38615) < 0.0001
+    assert std.f64.abs(e66.apply(-1.0, -0.26482).y + 0.03886) < 0.0001
+    assert std.f64.abs(e66.apply(-0.92095, -0.48617).y + 0.48583) < 0.0001
+    assert std.f64.abs(e66.apply(0.29644, -1.0).x - 0.09680) < 0.0001
+}
+
+test "center deadzone: past the edge the stick is exact, smoothed or not" {
+    let hard = Stick { center: .Circle, center_size: 0.2, ..plain(.Circle) }
+    assert near(hard.apply(0.19, 0.0).x, 0.0) && near(hard.apply(0.21, 0.0).x, 0.21)
+    let soft = Stick { center_smooth: 1.0, ..hard }
+    let inside = soft.apply(0.15, 0.0).x
+    assert inside > 0.0 && inside < 0.15 && near(soft.apply(0.21, 0.0).x, 0.21)
+}
+
+test "square center deadzone blocks its corners, circle does not" {
+    let q = Stick { center: .Square, center_size: 0.2, ..plain(.Circle) }
+    assert near(size(q.apply(0.18, 0.18)), 0.0)
+    let c = Stick { center: .Circle, ..q }
+    assert size(c.apply(0.18, 0.18)) > 0.0
+}
+
+test "musty: widening the lower edge straightens a pull down and nothing else" {
+    let s = Stick { edge_down: 0.3, ..plain(.Circle) }
+    let back = s.apply(0.25, 0.97)
+    assert near(back.x, 0.0) && near(back.y, 1.0)
+    assert s.apply(0.2, -0.97).x > 0.19
+    assert s.apply(0.97, 0.2).y > 0.19
+}
+
+test "stall: widening the x edge gives a full horizontal push, both ways" {
+    let s = Stick { edge_x: 0.35, ..plain(.Circle) }
+    for x in [0.97f64, -0.97] { for y in [0.3f64, -0.3] {
+        let o = s.apply(x, y)
+        assert near(o.y, 0.0) && near(std.f64.abs(o.x), 1.0)
+    } }
+    assert s.apply(0.3, 0.97).x > 0.29
+}
+
+test "outer edges narrow toward the middle" {
+    let s = Stick { edge_x: 0.4, ..plain(.Circle) }
+    assert near(s.apply(0.9, 0.3).y, 0.0) && near(s.apply(0.4, 0.3).y, 0.3)
+}
+
+test "timed edges replace only the widths that are set" {
+    let s = Stick { edge_x: 0.1, edge_up: 0.2, edge_down: 0.3, timed_x: 0.5, timed_down: 0.4 }.while_timed()
+    assert s.edge_x == 0.5 && s.edge_up == 0.2 && s.edge_down == 0.4
+}
+
+/// The output's angle from straight up or down, for a thumb at `degrees` and this far out.
+priv fn angle_for(s: Stick, degrees: f64, tilt: f64) -> f64 {
+    let a = degrees * DEGREE
+    let o = s.apply(tilt * std.f64.sin(a), 0.0 - tilt * std.f64.cos(a))
+    std.f64.atan2(std.f64.abs(o.x), std.f64.abs(o.y)) / DEGREE
+}
+
+/// Thumb and output angles measured off the picture in HybriDynamiX's speedflip Short, good to about
+/// a degree.
+test "diagonal angle matches their speedflip video" {
+    let readings: [[f64; 3]; 10] = [
+        [42.0, 61.2, 58.8], [42.0, 58.8, 56.0], [42.0, 52.6, 49.4], [41.9, 44.0, 41.0], [42.0, 33.2, 30.3],
+        [42.3, 27.9, 26.0], [42.5, 36.5, 33.1], [40.2, 35.3, 29.4], [38.8, 29.9, 23.3], [38.2, 30.9, 24.2],
+    ]
+    for r in readings {
+        let s = Stick { diag: 1.0, diag_angle: r[0], ..plain(.Raw) }
+        assert std.f64.abs(angle_for(s, r[1], 1.0) - r[2]) < 1.7
+    }
+}
+
+test "speedflip: every diagonal turns by the same amount, and straight pushes stay straight" {
+    for shape in [Outer.Circle, Outer.Square, Outer.Hybrid] {
+        let s = Stick { diag: 1.0, diag_angle: 38.0, ..plain(shape) }
+        assert near(angle_for(s, 45.0, 1.0), 38.0) && near(angle_for(s, 45.0, 0.6), 38.0)
+        for x in [0.72f64, -0.72] { for y in [0.72f64, -0.72] {
+            let o = s.apply(x, y)
+            assert o.x * x > 0.0 && o.y * y > 0.0 && near(std.f64.atan2(std.f64.abs(o.x), std.f64.abs(o.y)) / DEGREE, 38.0)
+        } }
+        assert near(s.apply(0.0, -1.0).x, 0.0) && near(s.apply(1.0, 0.0).y, 0.0)
+    }
+}
+
+test "diagonal reach works inward from the rim" {
+    let s = Stick { diag: 0.3, diag_angle: 35.0, ..plain(.Circle) }
+    assert near(angle_for(s, 45.0, 1.0), 35.0) && near(angle_for(s, 45.0, 0.85), 35.0)
+    assert near(angle_for(s, 45.0, 0.69), 45.0)
+}
+
+test "diagonal angle never swaps two thumb angles or changes the reach" {
+    for to in [35.0f64, 55.0] {
+        let s = Stick { diag: 1.0, diag_angle: to, ..plain(.Circle) }
+        let last = -1.0
+        for i in 0..=900u64 {
+            let now = angle_for(s, i.to_f64() / 10.0, 0.8)
+            assert now > last
+            last = now
+        }
+        assert near(size(s.apply(0.4, 0.5)), size(Vec2 { x: 0.4, y: 0.5 }))
+    }
+}
+
+test "x deadzone and diagonal angle together hold the chosen angle" {
+    let s = Stick { axial: .X, axial_size: 0.1, diag: 1.0, diag_angle: 40.0, ..plain(.Circle) }
+    for d in [40.0f64, 43.0, 45.0, 47.0, 50.0] { assert near(angle_for(s, d, 1.0), 40.0) }
+}
+
+test "sensitivity and invert apply to each direction separately" {
+    let s = Stick { sens_x: 0.5, sens_y: 2.0, invert_y: true, ..plain(.Raw) }
+    let o = s.apply(0.4, 0.3)
+    assert near(o.x, 0.2) && near(o.y, -0.6)
+    assert near(s.apply(0.0, 0.8).y, -1.0)
+}
+
+test "x deadzone holds the diagonal" {
+    let s = Stick { axial: .X, axial_size: 0.1, ..plain(.Circle) }
+    let o = s.apply(0.5, 0.55)
+    assert near(o.x, o.y) && o.x > 0.5
+}
+
+test "a fix makes the true resting point zero and keeps both ends reachable" {
+    let f = Fix { rest_x: -0.04 }
+    assert near(f.apply(-0.04, 0.0).x, 0.0)
+    assert near(f.apply(1.0, 0.0).x, 1.0) && near(f.apply(-1.0, 0.0).x, -1.0)
+}
+
+test "a measured rim blends between directions, all the way round" {
+    let f = Fix { measured: true, rim: [0.8f64; 32] }
+    f.rim[0] = 1.0
+    assert near(f.apply(1.0, 0.0).x, 1.0) && near(f.apply(0.0, 0.8).y, 1.0)
+    let half: f64 = 3.141592653589793 / 32.0
+    let sides: [f64; 2] = [half, 0.0 - half]
+    for a in sides { assert near(size(f.apply(0.9 * std.f64.cos(a), 0.9 * std.f64.sin(a))), 1.0) }
+}
+
+priv fn curve(points: Vec<(f64, f64)>, start: f64) -> Curve {
+    let c = Curve { start }
+    for (x, y) in points { c.x[c.n] = x; c.y[c.n] = y; c.n = c.n + 1 }
+    c.clean()
+}
+
+test "curve goes through its points, never falls, and keeps the ends" {
+    assert Curve {}.at(0.37) == 0.37
+    for c in [curve([(0.5, 0.2)], 0.0), curve([(0.2, 0.1), (0.25, 0.8), (0.9, 0.8)], 0.1), curve([(0.1, 0.0), (0.98, 0.0)], 0.0)] {
+        for i in 0..c.n { assert near(c.at(c.x[i]), c.y[i]) }
+        assert near(c.at(0.0), c.start) && near(c.at(1.0), 1.0)
+        let last = 0.0
+        for i in 0..=1000u64 {
+            let y = c.at(i.to_f64() / 1000.0)
+            assert y >= last - 0.000000001 && y <= 1.0
+            last = y
+        }
+    }
+}
+
+test "curve points are put in order" {
+    let c = curve([(0.5, 0.6), (0.3, 0.2), (2.0, 0.9)], 7.0)
+    assert c.n == 2 && c.start == 0.5 && c.x[1] > c.x[0] && c.y[1] >= c.y[0]
+    let wild = Curve { n: 900, start: 0.0 / 0.0 }.clean()
+    assert wild.n <= CURVE_POINTS && wild.start == 0.0
+}
+
+test "curve changes how far the stick goes, not where it points, and full tilt stays full" {
+    let s = Stick { curve: curve([(0.5, 0.25)], 0.0), ..plain(.Circle) }
+    let o = s.apply(0.3, 0.4)
+    assert near(size(o), 0.25) && near(o.x / o.y, 0.75)
+    assert near(size(at_rim(s, 30.0)), 1.0) && s.apply(0.0, 0.0) == Vec2 { x: 0.0, y: 0.0 }
+}
+
+test "the drawn deadzones are the ones that act" {
+    let s = Stick { center: .Circle, center_size: 0.2, edge_x: 0.3, ..plain(.Circle) }
+    assert s.gated(0.1, 0.0).held_a == 1.0 && s.gated(0.1, 0.1).held_b == 1.0
+    assert s.gated(0.9, 0.2).held_a == 0.0 && s.gated(0.9, 0.2).held_b == 1.0
+    assert s.gated(0.5, 0.5).held_a == 0.0 && s.gated(0.5, 0.5).held_b == 0.0
+    let x = Stick { axial: .X, axial_size: 0.1, ..plain(.Circle) }
+    assert x.gated(0.5, 0.52).held_a + x.gated(0.5, 0.52).held_b == 1.0
+}
+
+test "range lets a short stick reach full" {
+    let s = Stick { range: 0.8, ..plain(.Circle) }
+    assert near(s.apply(0.8, 0.0).x, 1.0) && near(s.apply(0.4, 0.0).x, 0.5)
+}
+
+test "clean forces wild values into range" {
+    let s = Stick { center_size: 7.0, range: 0.0, edge: 0.0 / 0.0, timed_ms: 0, timed_button: 1, ..Stick {} }.clean()
+    assert s.center_size == 0.9 && s.range == 0.5 && s.edge == 1.0 && s.timed_ms == 10 && s.timed_button == 304
+}
+
+test "every combination behaves" {
+    let outers: [Outer; 4] = [.Raw, .Circle, .Square, .Hybrid]
+    let centers: [Center; 3] = [.None, .Circle, .Square]
+    let axials: [Axial; 3] = [.None, .Cross, .X]
+    let levels: [f64; 3] = [0.0, 0.35, 1.0]
+    for o in 0..4u64 { for c in 0..3u64 { for a in 0..3u64 { for l in 0..3u64 {
+        let v = levels[l]
+        let s = Stick {
+            outer: outers[o], center: centers[c], axial: axials[a],
+            classic: l == 1, edge: v, center_size: v * 0.5, center_smooth: v, axial_size: v * 0.3,
+            edge_x: v * 0.5, edge_up: v * 0.4, edge_down: v * 0.2, edge_smooth: v, diag: v, diag_angle: 35.0 + v * 20.0,
+            curve: Curve { n: l * 2, x: [0.2f64, 0.5, 0.7, 0.9, 0.0, 0.0], y: [0.1f64, 0.4, 0.4, 1.0, 0.0, 0.0], start: v * 0.2 },
+        }.clean()
+        assert s.apply(0.0, 0.0) == Vec2 { x: 0.0, y: 0.0 }
+        for d in 0..72u64 {
+            let ang = d.to_f64() * 0.0872664625997
+            let ux = std.f64.cos(ang)
+            let uy = std.f64.sin(ang)
+            let last = 0.0
+            for k in 0..=50u64 {
+                let r = k.to_f64() / 50.0
+                let p = s.apply(ux * r, uy * r)
+                assert std.f64.is_finite(p.x) && std.f64.is_finite(p.y)
+                assert std.f64.abs(p.x) <= 1.0 && std.f64.abs(p.y) <= 1.0
+                if s.axial != .X {
+                    assert p.x * ux >= -0.000001 && p.y * uy >= -0.000001
+                }
+                if s.axial == .None && l == 0 {
+                    assert size(p) >= last - 0.000001
+                    last = size(p)
+                }
+            }
+        }
+    } } } }
+}

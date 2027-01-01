@@ -1,0 +1,14 @@
+namespace stickshape.pump
+
+test "a packed stick keeps its signs" {
+    let u = unpack(pack(-32767, 32767, 0, -1))
+    assert u[0] == -32767 && u[1] == 32767 && u[2] == 0 && u[3] == -1
+}
+
+test "waiting ends when the first timed edge does" {
+    assert patience([0, 0], 5000) == 50
+    assert patience([0, 12000001], 1) == 12
+    assert patience([3000000, 9000000], 2500000) == 1
+    assert patience([100, 0], 5000) == 0
+    assert patience([900000000, 0], 1) == 50
+}

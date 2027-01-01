@@ -1,0 +1,157 @@
+/// How the app talks to the service: a socket file next to the settings that only this user can open.
+/// The app sends one line and gets one line back.
+///
+///   live          -> the numbers in `Now`, as a JSON list
+///   get           -> the settings as JSON
+///   set {...}     -> `ok`, or `no`
+namespace stickshape.link
+
+/// What the controller is doing at this moment. Stick values run from -32767 to 32767.
+@derive(Copy, Eq, Show)
+pub struct Now {
+    /// Left x, y in and x, y out, then the same for the right stick.
+    sticks: [i32; 8] = [0; 8],
+    connected: bool = false,
+    frames: u64 = 0,
+    work_ns: u64 = 0,
+    /// Which sticks have timed edges on: 1 left, 2 right.
+    timed: u64 = 0,
+    buttons: u64 = 0,
+    /// The profile in use, counted from 1, or 0.
+    active: u64 = 0,
+    saved: u64 = 0,
+}
+
+priv const MAX_LINE: u64 = 262144
+priv const WORKERS: u64 = 4
+
+pub fn socket_path(settings_file: str) -> str {
+    let folder = std.path.parent(settings_file) ?? "."
+    "$folder/control.sock"
+}
+
+priv fn now_of(live: stickshape.pump.Live) -> str {
+    let order = std.sync.Ordering.Relaxed
+    let l = stickshape.pump.unpack(live.left.load(order))
+    let r = stickshape.pump.unpack(live.right.load(order))
+    let on: u64 = if live.connected.load(order) { 1 } else { 0 }
+    "[${l[0]},${l[1]},${l[2]},${l[3]},${r[0]},${r[1]},${r[2]},${r[3]},$on,${live.frames.load(order)},${live.work_ns.load(order)},${live.timed.load(order)},${live.buttons.load(order)},${live.active.load(order)},${live.saved.load(order)}]"
+}
+
+pub fn read_now(line: str) -> Option<Now> {
+    let .Ok(v) = try std.json.decode<Vec<i64>>(line) else { return .None }
+    if v.len() != 15 { return .None }
+    let n = Now {
+        connected: v[8] != 0, frames: v[9].to_u64(), work_ns: v[10].to_u64(), timed: v[11].to_u64(),
+        buttons: v[12].to_u64(), active: v[13].to_u64(), saved: v[14].to_u64(),
+    }
+    for i in 0..8u64 { n.sticks[i] = v[i].to_i32() }
+    .Some(n)
+}
+
+/// Reads up to the next line end. `held` keeps whatever came after it. `.None` when the other side
+/// has gone, or sends something far too long.
+priv fn line(fd: std.os.Fd, mut held: std.bytes.Bytes) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let from: u64 = 0
+    while true {
+        while from < held.len() {
+            if held.byte(from) == 10 {
+                let text = std.bytes.Bytes.new()
+                text.push_bytes(held.view_of()[0..from])
+                held.consume(from + 1)
+                return .Some(text.to_str() ?? "")
+            }
+            from = from + 1
+        }
+        if held.len() > MAX_LINE || std.sys.Net.recv_upto(fd, mut held, 16384)? == 0 { return .None }
+    }
+    .None
+}
+
+priv fn change(json: str, live: stickshape.pump.Live, state: std.sync.Mutex<stickshape.pump.State>, file: str) -> bool
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    let .Ok(sent) = try std.json.decode<stickshape.settings.Settings>(json) else { return false }
+    if sent.profiles.len() == 0 { return false }
+    let clean = sent.clean()
+    state.with { mut s => s.settings = clean.clone(); s.retune(live) }
+    let _ = live.saved.fetch_add(1, std.sync.Ordering.Relaxed)
+    if (try stickshape.settings.save(file, clean)) is .Err(e) {
+        std.sys.Stdio.eprintln("could not save settings to $file: ${e.kind}")
+    }
+    true
+}
+
+priv fn talk(fd: std.os.Fd, live: stickshape.pump.Live, state: std.sync.Mutex<stickshape.pump.State>, file: str)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let held = std.bytes.Bytes.new()
+    while line(fd, mut held)? is .Some(asked) {
+        let answer = if asked == "live" {
+            now_of(live)
+        } else if asked == "get" {
+            std.json.encode<stickshape.settings.Settings>(state.with { mut s => s.settings.clone() })
+        } else if asked.starts_with("set ") && change(asked[4..asked.len()].clone(), live, state, file) {
+            "ok"
+        } else {
+            "no"
+        }
+        std.sys.Net.send(fd, "$answer\n")?
+    }
+}
+
+/// Opens the socket apps connect to. Only one service can own it, so this gives `.None` if another
+/// one is already answering there.
+pub fn listen(file: str) -> Option<std.os.Fd>
+    needs { std.sys.Net, std.sys.Unix, std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let path = socket_path(file)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    match (try std.sys.Unix.connect(path)) {
+        .Ok(fd) => { std.sys.Net.close_quiet(move fd); return .None }
+        // A service that was stopped leaves its socket behind. Nobody answers on it, so it can go.
+        .Err(_) => { let _ = try std.sys.Fs.remove(path) }
+    }
+    .Some(std.sys.Unix.listen_with_mode(path, 8, 0o600)?)
+}
+
+pub fn serve(listener: std.os.Fd, live: stickshape.pump.Live, state: std.sync.Mutex<stickshape.pump.State>, file: str)
+    needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, std.sys.Stdio }
+{
+    // Each open app keeps one worker busy.
+    std.tasks.for_n_unordered(WORKERS, WORKERS) { _worker =>
+        while true {
+            let conn = std.sys.Net.accept(listener) catch { _ => break }
+            let _ = try talk(conn, live, state, file)
+            std.sys.Net.close_quiet(move conn)
+        }
+    }
+}
+
+pub linear struct Client { fd: std.os.Fd, held: std.bytes.Bytes }
+
+pub fn Client.open(path: str) -> Client needs { std.sys.Unix } fails { std.sys.IoError } {
+    Client { fd: std.sys.Unix.connect(path)?, held: std.bytes.Bytes.new() }
+}
+
+pub fn Client.ask(mut c: Client, text: str) -> Option<str> needs { std.sys.Net } {
+    if (try std.sys.Net.send(c.fd, "$text\n")) is .Err(_) { return .None }
+    (try line(c.fd, mut c.held)).unwrap_or(.None)
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+test "the live line reads back" {
+    let live = stickshape.pump.Live.new()
+    live.left.store(stickshape.pump.pack(-32767, 5, 0, 32767), std.sync.Ordering.Relaxed)
+    live.connected.store(true, std.sync.Ordering.Relaxed)
+    live.active.store(2, std.sync.Ordering.Relaxed)
+    let n = read_now(now_of(live)).unwrap_or(Now {})
+    assert n.sticks[0] == -32767 && n.sticks[1] == 5 && n.sticks[3] == 32767 && n.connected && n.active == 2
+    assert read_now("[1,2]").is_none() && read_now("hello").is_none()
+}

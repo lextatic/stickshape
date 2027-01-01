@@ -1,0 +1,6 @@
+Package {
+    name: "stickshape"
+    version: "0.1.0"
+    entry: "stickshape.main"
+    ffi: Ffi { symbols: ["open", "read", "write", "ioctl", "close", "poll", "sched_setscheduler"] }
+}

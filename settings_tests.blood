@@ -1,0 +1,76 @@
+namespace stickshape.settings
+
+priv fn two() -> Settings {
+    Settings { profiles: [
+        Profile { name: "Rocket League", game: "RocketLeague.ex", left: stickshape.engine.Stick { edge_x: 0.2 } },
+        Profile { name: "Other", game: "other", left: stickshape.engine.Stick { edge_x: 0.4 } },
+    ] }
+}
+
+test "the running game picks its profile" {
+    let s = two()
+    assert s.tuning("other").active == 2 && s.tuning("other").left.edge_x == 0.4
+    assert s.tuning("RocketLeague.ex").active == 1
+    assert s.tuning("").active == 0 && s.tuning("something").active == 0
+    s.other = 2
+    assert s.tuning("").active == 2 && s.tuning("RocketLeague.ex").active == 1
+    s.other = 9
+    assert s.tuning("").active == 0
+}
+
+test "a profile can be switched on and off by hand" {
+    let s = two()
+    s.set_use(1, .On)
+    assert s.tuning("").active == 2 && s.tuning("RocketLeague.ex").active == 2
+    s.set_use(0, .On)
+    assert s.tuning("other").active == 1 && s.profiles[1].mode == .Game
+    s.set_use(0, .Off)
+    assert s.tuning("RocketLeague.ex").active == 0 && s.tuning("other").active == 2 && s.games() == ["other"]
+    s.other = 1
+    assert s.tuning("").active == 0
+    s.set_use(0, .Game)
+    assert s.tuning("").active == 1
+    s.profiles[0].mode = .On
+    s.profiles[1].mode = .On
+    assert s.clean().profiles[1].mode == .Game && s.clean().profiles[0].mode == .On
+}
+
+test "profiles move, and the fallback stays the same one" {
+    let s = two()
+    s.profiles.push(Profile { name: "Third" })
+    for other in 0..=3u64 {
+        for from in 0..3u64 { for to in 0..3u64 {
+            let m = s.clone()
+            m.other = other
+            m.move_profile(from, to)
+            assert m.profiles.len() == 3 && m.profiles[to].name == s.profiles[from].name
+            assert if other == 0 { m.other == 0 } else { m.profiles[m.other - 1].name == s.profiles[other - 1].name }
+        } }
+    }
+    s.move_profile(0, 9)
+    assert s.profiles[0].name == "Rocket League"
+}
+
+test "names are kept short without breaking letters" {
+    assert cut("abcdef", 3) == "abc" && cut("abé", 3) == "ab" && cut("abé", 4) == "abé"
+    let s = two()
+    s.profiles[0].name = "  "
+    s.profiles[1].game = "a-very-long-process-name"
+    s.other = 7
+    let c = s.clean()
+    assert c.profiles[0].name == "Profile" && c.profiles[1].game == "a-very-long-pro" && c.other == 0
+}
+
+test "text that isn't settings is refused" {
+    assert read("nonsense").is_none() && read("{}").is_none()
+}
+
+test "settings are saved and read back" {
+    provide { std.sys.MemFs } {
+        let s = two()
+        s.right_fix = stickshape.engine.Fix { rest_x: 0.02, measured: true, rim: [0.9f64; 32] }
+        s.profiles[1].right.curve = stickshape.engine.Curve { n: 1, x: [0.5f64, 0.0, 0.0, 0.0, 0.0, 0.0], y: [0.3f64, 0.0, 0.0, 0.0, 0.0, 0.0] }
+        save("/home/me/.config/stickshape/settings.json", s)?
+        assert read(std.sys.Fs.read_text("/home/me/.config/stickshape/settings.json")?).unwrap_or(Settings {}) == s
+    }
+}

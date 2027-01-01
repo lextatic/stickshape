@@ -1,0 +1,147 @@
+namespace stickshape.cleanup
+
+pub const RESTS: u64 = 5
+pub const TURNS: f64 = 3.0
+/// Makes sure a full push reaches the rim every time, not just on its best try.
+priv const SURE: f64 = 0.98
+priv const STILL_MS: u64 = 300
+
+/// Finds where the stick comes to rest. Worn sticks stop somewhere else each time, so this watches
+/// several flicks.
+@derive(Copy)
+pub struct Rest {
+    count: u64 = 0,
+    pushed: bool = false,
+    from_x: f64 = 0.0,
+    from_y: f64 = 0.0,
+    since_ms: u64 = 0,
+    low_x: f64 = 0.0,
+    high_x: f64 = 0.0,
+    low_y: f64 = 0.0,
+    high_y: f64 = 0.0,
+}
+
+pub fn Rest.done(r: Rest) -> bool { r.count >= RESTS }
+
+pub fn Rest.feed(mut r: Rest, x: f64, y: f64, now_ms: u64) {
+    if r.done() { return }
+    if std.f64.sqrt(x * x + y * y) > 0.5 { r.pushed = true }
+    if std.f64.abs(x - r.from_x) > 0.012 || std.f64.abs(y - r.from_y) > 0.012 || r.since_ms == 0 {
+        r.from_x = x
+        r.from_y = y
+        r.since_ms = now_ms
+        return
+    }
+    if !r.pushed || now_ms - r.since_ms < STILL_MS || std.f64.sqrt(x * x + y * y) > 0.25 { return }
+    if r.count == 0 {
+        r.low_x = x
+        r.high_x = x
+        r.low_y = y
+        r.high_y = y
+    }
+    r.low_x = std.f64.min(r.low_x, x)
+    r.high_x = std.f64.max(r.high_x, x)
+    r.low_y = std.f64.min(r.low_y, y)
+    r.high_y = std.f64.max(r.high_y, y)
+    r.count = r.count + 1
+    r.pushed = false
+}
+
+pub fn Rest.x(r: Rest) -> f64 { (r.low_x + r.high_x) / 2.0 }
+pub fn Rest.y(r: Rest) -> f64 { (r.low_y + r.high_y) / 2.0 }
+
+pub fn Rest.deadzone(r: Rest) -> f64 {
+    let w = (r.high_x - r.low_x) / 2.0
+    let h = (r.high_y - r.low_y) / 2.0
+    std.f64.ceil((std.f64.sqrt(w * w + h * h) + 0.015) * 200.0) / 200.0
+}
+
+@derive(Copy)
+pub struct Rim {
+    rest_x: f64,
+    rest_y: f64,
+    reach: [f64; 32] = [0.0f64; 32],
+    turned: f64 = 0.0,
+    last: f64 = 0.0,
+    started: bool = false,
+}
+
+pub fn Rim.feed(mut m: Rim, x: f64, y: f64) {
+    let dx = x - m.rest_x
+    let dy = y - m.rest_y
+    let reach = std.f64.sqrt(dx * dx + dy * dy)
+    if reach < 0.6 { m.started = false; return }
+    let turn = std.f64.atan2(dy, dx) / 6.283185307179586
+    if turn < 0.0 { turn = turn + 1.0 }
+    if m.started {
+        let step = std.f64.abs(turn - m.last)
+        m.turned = m.turned + std.f64.min(step, 1.0 - step)
+    }
+    m.started = true
+    m.last = turn
+    let i = std.f64.floor(turn * 32.0 + 0.5).to_u64() % stickshape.engine.RIM_PARTS
+    m.reach[i] = std.f64.max(m.reach[i], reach)
+}
+
+pub fn Rim.progress(m: Rim) -> f64 {
+    let seen: u64 = 0
+    for r in m.reach { if r > 0.0 { seen = seen + 1 } }
+    std.f64.min(std.f64.min(m.turned / TURNS, 1.0), seen.to_f64() / 32.0)
+}
+
+pub fn Rim.done(m: Rim) -> bool { m.progress() >= 1.0 }
+
+pub fn Rim.fix(m: Rim) -> stickshape.engine.Fix {
+    let f = stickshape.engine.Fix { rest_x: m.rest_x, rest_y: m.rest_y, measured: true }
+    for i in 0..stickshape.engine.RIM_PARTS { f.rim[i] = m.reach[i] * SURE }
+    f.clean()
+}
+
+priv fn worn(turn: f64) -> (f64, f64) {
+    let a = turn * 6.283185307179586
+    let r = 0.92 + 0.08 * std.f64.cos(2.0 * a)
+    (0.04 + r * std.f64.cos(a), -0.02 + r * std.f64.sin(a))
+}
+
+test "rest is the middle of where the stick settles" {
+    let r = Rest {}
+    let now: u64 = 1
+    let spots: [[f64; 2]; 5] = [[0.05, 0.0], [0.03, -0.04], [0.04, -0.02], [0.05, -0.01], [0.03, 0.0]]
+    // Lying still at the start doesn't count: nobody has let go of it yet.
+    for _ in 0..100u64 { r.feed(0.2, 0.0, now); now = now + 8 }
+    assert r.count == 0
+    for p in spots {
+        for _ in 0..10u64 { r.feed(0.9, 0.1, now); now = now + 8 }
+        for _ in 0..60u64 { r.feed(p[0], p[1], now); now = now + 8 }
+    }
+    assert r.done() && std.f64.abs(r.x() - 0.04) < 0.0001 && std.f64.abs(r.y() + 0.02) < 0.0001
+    assert r.deadzone() > 0.022 && r.deadzone() < 0.05
+}
+
+test "a measured stick becomes round, centered and able to reach the rim" {
+    let m = Rim { rest_x: 0.04, rest_y: -0.02 }
+    for i in 0..=1000u64 {
+        assert !m.done()
+        let (x, y) = worn(i.to_f64() * 0.00299)
+        m.feed(x, y)
+    }
+    for i in 0..20u64 { let (x, y) = worn(0.99 + i.to_f64() * 0.003); m.feed(x, y) }
+    assert m.done()
+    let f = m.fix()
+    let rest = f.apply(0.04, -0.02)
+    assert std.f64.abs(rest.x) < 0.0001 && std.f64.abs(rest.y) < 0.0001
+    for i in 0..360u64 {
+        let (x, y) = worn(i.to_f64() / 360.0)
+        let o = f.apply(x, y)
+        let reach = std.f64.sqrt(o.x * o.x + o.y * o.y)
+        assert reach >= 1.0 && reach < 1.04
+    }
+}
+
+test "letting go or cutting across the middle isn't measured" {
+    let m = Rim { rest_x: 0.0, rest_y: 0.0 }
+    m.feed(1.0, 0.0)
+    m.feed(0.1, 0.0)
+    m.feed(-1.0, 0.0)
+    assert m.turned == 0.0 && !m.done()
+}

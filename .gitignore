@@ -1,0 +1,8 @@
+.blood/
+__pycache__/
+# Built by build.sh and package.sh
+/stickshape
+/stickshape-app
+/*.new
+/app/vendor/
+/dist/

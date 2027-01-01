@@ -1,0 +1,258 @@
+namespace stickshape_app.app
+
+priv const W: f64 = 1240.0
+priv const H: f64 = 800.0
+
+priv fn fresh() -> App { App { settings: stickshape.settings.Settings.default() } }
+
+priv fn find(a: App, label: str) -> (f64, f64) {
+    for l in a.ui.p.labels { if l.text == label { return (l.x, l.y) } }
+    assert label == "on screen"
+    (0.0, 0.0)
+}
+
+priv fn click(mut a: App, x: f64, y: f64, t: u64) {
+    a.ui.input.x = x
+    a.ui.input.y = y
+    a.ui.input.pressed = true
+    a.ui.input.down = true
+    let _ = a.frame(1.0, W, H, t)
+    a.ui.input.settle()
+    a.ui.input.released = true
+    a.ui.input.down = false
+    let _ = a.frame(1.0, W, H, t + 1)
+    a.ui.input.settle()
+    let _ = a.frame(1.0, W, H, t + 2)
+}
+
+priv fn press(mut a: App, label: str, t: u64) {
+    let _ = a.frame(1.0, W, H, t)
+    let (x, y) = find(a, label)
+    click(mut a, x, y, t)
+}
+
+test "choosing a shape changes the stick, and undo brings the old one back" {
+    let a = fresh()
+    press(mut a, "Hybrid", 1000)
+    assert a.stick().outer == .Hybrid && a.unsent && a.settings.profiles[0].right.outer == .Circle
+    press(mut a, "Square", 2000)
+    press(mut a, "Undo", 3000)
+    assert a.stick().outer == .Hybrid
+    press(mut a, "Undo", 4000)
+    assert a.stick().outer == .Circle && a.past.len() == 0
+    press(mut a, "Undo", 5000)
+    assert a.stick().outer == .Circle
+}
+
+test "both sticks change together only when asked" {
+    let a = fresh()
+    press(mut a, "Change both together", 1000)
+    press(mut a, "Square", 2000)
+    assert a.settings.profiles[0].left.outer == .Square && a.settings.profiles[0].right.outer == .Square
+}
+
+test "profiles are made, copied and deleted, and the rest keep their place" {
+    let a = fresh()
+    press(mut a, "New", 1000)
+    assert a.settings.profiles.len() == 2 && a.profile == 1
+    a.settings.other = 2
+    press(mut a, "Rocket League", 2000)
+    assert a.profile == 0
+    press(mut a, "Copy", 3000)
+    assert a.profile == 2 && a.settings.profiles[2].name == "Rocket League copy" && a.settings.profiles[2].game.is_empty()
+    press(mut a, "Rocket League", 4000)
+    press(mut a, "Delete", 5000)
+    assert a.settings.profiles.len() == 2 && a.settings.other == 1
+    press(mut a, "Delete", 6000)
+    press(mut a, "Delete", 7000)
+    assert a.settings.profiles.len() == 1 && a.settings.other == 0
+}
+
+test "profiles are dragged and moved into another order" {
+    let a = fresh()
+    press(mut a, "New", 1000)
+    press(mut a, "New", 2000)
+    a.settings.other = 1
+    let (x, y) = find(a, "Rocket League")
+    a.ui.input.x = x
+    a.ui.input.y = y
+    a.ui.input.pressed = true
+    a.ui.input.down = true
+    let _ = a.frame(1.0, W, H, 3000)
+    a.ui.input.settle()
+    for _ in 0..60u64 {
+        a.ui.input.y = a.ui.input.y + 2.0
+        let _ = a.frame(1.0, W, H, 3010)
+    }
+    a.ui.input.released = true
+    a.ui.input.down = false
+    let _ = a.frame(1.0, W, H, 3020)
+    a.ui.input.settle()
+    assert a.settings.profiles[2].name == "Rocket League" && a.profile == 2 && a.settings.other == 3 && a.unsent
+    press(mut a, "Move up", 4000)
+    assert a.settings.profiles[1].name == "Rocket League" && a.profile == 1 && a.settings.other == 2
+    press(mut a, "Move down", 5000)
+    press(mut a, "Move down", 6000)
+    assert a.settings.profiles[2].name == "Rocket League" && a.profile == 2
+    press(mut a, "Undo", 7000)
+    assert a.settings.profiles[1].name == "Rocket League"
+}
+
+test "a profile is switched on and off by hand" {
+    let a = fresh()
+    press(mut a, "On", 1000)
+    assert a.settings.profiles[0].mode == .On && a.settings.tuning("").active == 1
+    press(mut a, "New", 2000)
+    press(mut a, "On", 3000)
+    assert a.settings.profiles[0].mode == .Game && a.settings.tuning("RocketLeague.ex").active == 2
+    press(mut a, "Off", 4000)
+    assert a.settings.tuning("").active == 0
+}
+
+test "a resting stick's trembling isn't movement" {
+    let a = fresh()
+    let was = a.now.sticks
+    assert a.stirred(was) == 0 && a.settled()
+    a.now.sticks[0] = 257
+    a.now.sticks[4] = 9000
+    assert a.stirred(was) == 1
+    a.now.sticks[2] = 5000
+    assert a.stirred(was) == 2
+    let _ = a.frame(1.0, W, H, 1000)
+    a.now.active = 1
+    a.now.sticks[2] = 20000
+    let _ = a.frame(1.0, W, H, 1016)
+    assert !a.settled()
+    for i in 0..40u64 { let _ = a.frame(1.0, W, H, 1032 + i * 16) }
+    assert a.settled()
+}
+
+test "a drag on a slider is one step to undo" {
+    let a = fresh()
+    press(mut a, "Edges", 1000)
+    let (x, y) = find(a, "X width")
+    a.ui.input.x = x + 10.0
+    a.ui.input.y = y + 24.0
+    a.ui.input.pressed = true
+    a.ui.input.down = true
+    for i in 0..30u64 {
+        let _ = a.frame(1.0, W, H, 2000 + i * 16)
+        a.ui.input.settle()
+        a.ui.input.x = a.ui.input.x + 5.0
+    }
+    a.ui.input.down = false
+    let _ = a.frame(1.0, W, H, 2500)
+    assert a.stick().edge_x > 0.1 && a.past.len() == 1
+}
+
+test "typing a number sets it, within its limits" {
+    let a = fresh()
+    press(mut a, "Edges", 1000)
+    let (_, y) = find(a, "Lower Y width")
+    let box = W - MARGIN - 40.0
+    click(mut a, box, y, 2000)
+    assert a.ui.typing == "edge_down/n"
+    a.ui.typed = ""
+    a.ui.input.text = "13.5"
+    let _ = a.frame(1.0, W, H, 2100)
+    a.ui.input.settle()
+    a.ui.input.keys.push(.Enter)
+    let _ = a.frame(1.0, W, H, 2200)
+    assert std.f64.abs(a.stick().edge_down - 0.135) < 0.000001 && a.ui.typing.is_empty()
+    a.ui.input.settle()
+    click(mut a, box, y, 3000)
+    a.ui.typed = "900"
+    press(mut a, "Center", 3100)
+    assert a.stick().edge_down == 0.5 && a.tab == .Center
+}
+
+test "the keyboard reaches and moves controls" {
+    let a = fresh()
+    press(mut a, "Center", 1000)
+    a.ui.focus = "center_size"
+    a.ui.input.keys.push(.Right)
+    let _ = a.frame(1.0, W, H, 2000)
+    assert std.f64.abs(a.stick().center_size - 0.055) < 0.000001
+    a.ui.input.settle()
+    a.ui.input.keys.push(.Tab)
+    let _ = a.frame(1.0, W, H, 2100)
+    assert a.ui.focus == "center_size/n" && a.ui.keyboard
+    a.ui.input.settle()
+    a.ui.input.keys.push(.BackTab)
+    let _ = a.frame(1.0, W, H, 2200)
+    assert a.ui.focus == "center_size"
+}
+
+test "curve points are added, dragged and removed" {
+    let a = fresh()
+    press(mut a, "Response", 1000)
+    let (gx, gy) = find(a, "Click to add a point, drag to move it, right-click to remove it.")
+    let left = gx + 10.0
+    let bottom = gy - 22.0
+    let w = PANEL - 34.0
+    click(mut a, left + 0.5 * w, bottom - 0.25 * 210.0, 2000)
+    assert a.stick().curve.n == 1 && std.f64.abs(a.stick().curve.x[0] - 0.5) < 0.01 && std.f64.abs(a.stick().curve.y[0] - 0.25) < 0.05
+    click(mut a, left + 0.8 * w, bottom - 0.7 * 210.0, 3000)
+    assert a.stick().curve.n == 2
+    let p = a.stick().curve
+    a.ui.input.x = left + p.x[0] * w
+    a.ui.input.y = bottom - p.y[0] * 210.0
+    a.ui.input.right = true
+    let _ = a.frame(1.0, W, H, 4000)
+    assert a.stick().curve.n == 1 && a.stick().curve.x[0] > 0.7
+}
+
+test "a game is chosen from the list" {
+    let a = fresh()
+    a.games = ["Peak.exe"]
+    press(mut a, "New", 1000)
+    press(mut a, "No game", 2000)
+    assert a.ui.menu.is_some()
+    let (x, y) = find(a, "Peak")
+    click(mut a, x, y, 3000)
+    assert a.settings.profiles[1].game == "Peak.exe" && a.ui.menu.is_none()
+}
+
+test "measuring ends with a correction that every profile shares" {
+    let a = fresh()
+    a.linked_up = true
+    let now = stickshape.link.Now { connected: true }
+    a.hear(now, 900)
+    press(mut a, "Clean up", 1000)
+    press(mut a, "Start measuring", 2000)
+    let t: u64 = 3000
+    for _ in 0..5u64 {
+        for i in 0..70u64 {
+            now.sticks[0] = if i < 10 { 30000 } else { 1300 }
+            a.hear(now, t)
+            t = t + 8
+        }
+    }
+    assert a.measure is .Rim { at: _ }
+    for i in 0..1100u64 {
+        let turn = i.to_f64() * 0.018
+        now.sticks[0] = (std.f64.cos(turn) * 29000.0).to_i32() + 1300
+        now.sticks[1] = (std.f64.sin(turn) * 29000.0).to_i32()
+        a.hear(now, t)
+        t = t + 8
+    }
+    assert a.measure is .Idle && a.settings.left_fix.measured && !a.settings.right_fix.measured && a.unsent
+    let o = a.settings.left_fix.apply((29000.0 + 1300.0) / 32767.0, 0.0)
+    assert o.x >= 1.0 && o.x < 1.04
+    assert a.suits[0] > 0.0
+}
+
+test "a profile that isn't in use shows what it would do" {
+    let a = fresh()
+    a.settings.profiles[0].left = stickshape.engine.Stick { edge_x: 0.4, timed: true, timed_ms: 100 }
+    let now = stickshape.link.Now { connected: true }
+    now.sticks = [32767, 9000, 32767, 9000, 0, 0, 0, 0]
+    a.hear(now, 1000)
+    assert a.result(1000).y == 0.0 && !a.lit(1000)
+    now.buttons = 1
+    a.hear(now, 2000)
+    assert a.lit(2050) && !a.lit(2101)
+    now.active = 1
+    a.hear(now, 3000)
+    assert a.result(3000).y > 0.2
+}

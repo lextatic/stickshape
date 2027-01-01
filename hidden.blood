@@ -1,0 +1,56 @@
+namespace stickshape.hidden
+
+pub fn is_pad(uevent: str) -> bool {
+    for line in uevent.lines() {
+        if !line.starts_with("HID_ID=") { continue }
+        let parts = line.split(":")
+        if parts.len() != 3 || !parts[1].ends_with("054C") { return false }
+        for p in ["05C4", "09CC", "0BA0", "0CE6", "0DF2"] { if parts[2].ends_with(p) { return true } }
+    }
+    false
+}
+
+priv fn opens(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.open(path, std.sys.OpenHow.Read)) {
+        .Ok(fd) => { std.sys.Fs.close_quiet(move fd); true }
+        .Err(_) => false,
+    }
+}
+
+priv fn sys_text(path: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text(path) ?? "").trim() }
+
+/// Every device file that would let a program read a supported pad's sticks. This reads `/sys`, so it
+/// also finds pads that this user may not open.
+pub fn doors() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for entry in (std.sys.Fs.list("/sys/class/hidraw") ?? []) {
+        if is_pad(sys_text("/sys/class/hidraw/${entry.name}/device/uevent")) { out.push("/dev/${entry.name}") }
+    }
+    for entry in (std.sys.Fs.list("/sys/class/input") ?? []) {
+        if !entry.name.starts_with("event") && !entry.name.starts_with("js") { continue }
+        let base = "/sys/class/input/${entry.name}/device"
+        let id = "HID_ID=0003:${sys_text("$base/id/vendor")}:${sys_text("$base/id/product")}"
+        let name = sys_text("$base/name")
+        if !is_pad(std.text.ascii_upper_str(id)) { continue }
+        if name.contains("Motion Sensors") || name.contains("Touchpad") { continue }
+        out.push("/dev/input/${entry.name}")
+    }
+    out
+}
+
+pub fn report() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let found = doors()
+    if found.len() == 0 { std.sys.Stdio.eprintln("no supported controller is plugged in"); return 1 }
+    let open: u64 = 0
+    for path in found {
+        if opens(path) { open = open + 1; std.sys.Stdio.eprintln("$path: Steam and games can read it") }
+        else { std.sys.Stdio.eprintln("$path: closed") }
+    }
+    std.sys.Stdio.eprintln(if open == 0 { "The real controller is hidden." } else { "The real controller is NOT hidden." })
+    if open == 0 { 0 } else { 1 }
+}
+
+test "only supported Sony pads count" {
+    assert is_pad("DRIVER=playstation\nHID_ID=0003:0000054C:000009CC\n")
+    assert !is_pad("DRIVER=hid-generic\nHID_ID=0003:0000046D:0000C547\n")
+}

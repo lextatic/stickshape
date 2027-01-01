@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Stickshape
+Comment=Shape your controller's sticks
+Exec=@APP@
+Icon=stickshape
+Categories=Settings;HardwareSettings;
+StartupWMClass=stickshape

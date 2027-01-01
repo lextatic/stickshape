@@ -1,0 +1,367 @@
+namespace stickshape_app
+
+priv const HELP: str = "stickshape-app: the window for Stickshape\n\n  --settings FILE  talk to the service that uses this settings file\n  --script FILE    for testing: act out the steps in this file, then quit\n"
+
+priv const REGULAR: [str; 3] = ["/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf", "/usr/share/fonts/cantarell/Cantarell-VF.otf"]
+priv const HEAVY: [str; 3] = ["/usr/share/fonts/noto/NotoSans-Bold.ttf", "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf", "/usr/share/fonts/cantarell/Cantarell-VF.otf"]
+/// Text sizes for Title, Bold, Body and Small.
+priv const SIZES: [f64; 4] = [19.0, 14.0, 14.0, 12.0]
+
+priv const FRAME_MS: u64 = 16
+
+priv struct Screen {
+    window: stickshape_app.sdl.Window,
+    renderer: stickshape_app.sdl.Renderer,
+    engine: stickshape_app.sdl.Engine,
+    fonts: [stickshape_app.sdl.Font; 4],
+    k: f64,
+    picture: Option<stickshape_app.sdl.Texture>,
+    scene: Option<stickshape_app.app.Scene>,
+}
+
+priv fn open_font(paths: [str; 3], size: f64) -> Option<stickshape_app.sdl.Font> needs { stickshape_app.sdl.Ttf } {
+    for path in paths {
+        if stickshape_app.sdl.Ttf.open(stickshape_app.sdl.c_text(path), size.to_f32()) is .Some(f) { return .Some(f) }
+    }
+    .None
+}
+
+priv fn Screen.open() -> Option<Screen> needs { stickshape_app.sdl.Sdl, stickshape_app.sdl.Ttf } {
+    let _ = stickshape_app.sdl.Sdl.metadata(c"Stickshape", c"0.1.0", c"stickshape")
+    let _ = stickshape_app.sdl.Sdl.hint(c"SDL_VIDEO_ALLOW_SCREENSAVER", c"1")
+    if !stickshape_app.sdl.Sdl.init(stickshape_app.sdl.INIT_VIDEO) || !stickshape_app.sdl.Ttf.init() { return .None }
+    let .Some(window) = stickshape_app.sdl.Sdl.window(c"Stickshape", 1240, 800, stickshape_app.sdl.RESIZABLE | stickshape_app.sdl.HIGH_DENSITY) else { return .None }
+    let _ = stickshape_app.sdl.Sdl.min_size(window, 1040, 640)
+    // Vulkan takes less than half the memory of OpenGL.
+    let found = stickshape_app.sdl.Sdl.renderer(window, .Some(c"vulkan"))
+    if found.is_none() { found = stickshape_app.sdl.Sdl.renderer(window, .None) }
+    let .Some(renderer) = found else { return .None }
+    let _ = stickshape_app.sdl.Sdl.vsync(renderer, 1)
+    let _ = stickshape_app.sdl.Sdl.blend(renderer, stickshape_app.sdl.BLEND)
+    let .Some(engine) = stickshape_app.sdl.Ttf.engine(renderer) else { return .None }
+    let .Some(title) = open_font(HEAVY, SIZES[0]) else { return .None }
+    let .Some(bold) = open_font(HEAVY, SIZES[1]) else { return .None }
+    let .Some(body) = open_font(REGULAR, SIZES[2]) else { return .None }
+    let .Some(small) = open_font(REGULAR, SIZES[3]) else { return .None }
+    .Some(Screen { window, renderer, engine, fonts: [title, bold, body, small], k: 1.0, picture: .None, scene: .None })
+}
+
+priv fn Screen.rescale(mut s: Screen) needs { stickshape_app.sdl.Sdl, stickshape_app.sdl.Ttf } {
+    let k = std.f64.clamp(stickshape_app.sdl.Sdl.scale(s.window).to_f64(), 0.5, 4.0)
+    if k == s.k { return }
+    s.k = k
+    for i in 0..4u64 { let _ = stickshape_app.sdl.Ttf.set_size(s.fonts[i], (SIZES[i] * k).to_f32()) }
+}
+
+priv fn Screen.write(s: Screen, l: stickshape_app.paint.Label) needs { stickshape_app.sdl.Ttf } {
+    let font = s.fonts[match l.face { .Title => 0, .Bold => 1, .Body => 2, .Small => 3 }]
+    let words = l.text.clone()
+    while true {
+        let bytes = std.bytes.of_str(words)
+        let .Some(t) = stickshape_app.sdl.Ttf.text(s.engine, font, bytes, bytes.len()) else { return }
+        let w: i32 = 0
+        let h: i32 = 0
+        let _ = stickshape_app.sdl.Ttf.size(t, mut w, mut h)
+        if l.max > 0.0 && w.to_f64() > l.max * s.k && words.len() > 4 {
+            stickshape_app.sdl.Ttf.destroy(t)
+            let plain = if words.ends_with("…") { words.len() - 3 } else { words.len() }
+            words = "${stickshape.settings.cut(words, plain - 1)}…"
+            continue
+        }
+        let x = l.x * s.k - w.to_f64() * (match l.align { .Left => 0.0, .Center => 0.5, .Right => 1.0 })
+        let y = l.y * s.k - h.to_f64() / 2.0
+        let _ = stickshape_app.sdl.Ttf.color(t, l.color.r.to_f32(), l.color.g.to_f32(), l.color.b.to_f32(), l.color.a.to_f32())
+        let _ = stickshape_app.sdl.Ttf.draw(t, std.f64.round(x).to_f32(), std.f64.round(y).to_f32())
+        stickshape_app.sdl.Ttf.destroy(t)
+        return
+    }
+}
+
+priv fn Screen.repaint(mut s: Screen, scene: stickshape_app.app.Scene) needs { stickshape_app.sdl.Sdl } {
+    if s.scene == .Some(scene) || scene.pixels == 0 { return }
+    let resized = if s.scene is .Some(old) { old.pixels != scene.pixels } else { true }
+    let n = scene.pixels.to_i32()
+    if resized {
+        if s.picture is .Some(old) { stickshape_app.sdl.Sdl.destroy_texture(old) }
+        s.picture = stickshape_app.sdl.Sdl.texture(s.renderer, stickshape_app.sdl.RGBA, 0, n, n)
+        if s.picture is .Some(t) { let _ = stickshape_app.sdl.Sdl.texture_blend(t, stickshape_app.sdl.BLEND) }
+    }
+    let tint = if scene.lit { stickshape_app.ui.ACCENT } else { stickshape_app.ui.INK }
+    let pixels = stickshape_app.picture.draw(scene.stick, scene.pixels, tint, if scene.lit { 2.0 } else { 1.0 })
+    if s.picture is .Some(t) { let _ = stickshape_app.sdl.Sdl.update(t, .None, pixels, n * 4) }
+    s.scene = .Some(scene)
+}
+
+priv fn Screen.show(s: Screen, p: stickshape_app.paint.Paint) needs { stickshape_app.sdl.Sdl, stickshape_app.sdl.Ttf } {
+    let bg = stickshape_app.paint.rgb(stickshape_app.ui.BG)
+    let _ = stickshape_app.sdl.Sdl.color(s.renderer, bg.r.to_f32(), bg.g.to_f32(), bg.b.to_f32(), 1.0)
+    let _ = stickshape_app.sdl.Sdl.clear(s.renderer)
+    for step in p.steps {
+        match step {
+            .Shapes { from, count } => {
+                let _ = stickshape_app.sdl.Sdl.geometry(s.renderer, .None, p.corners, p.corners.len().to_i32(), p.index[from..from + count], count.to_i32())
+            }
+            .Label { at } => s.write(p.labels[at]),
+            .Picture { to } => {
+                if s.picture is .Some(t) {
+                    let area: [stickshape_app.sdl.FRect; 1] = [stickshape_app.sdl.FRect {
+                        x: std.f64.round(to.x * s.k).to_f32(), y: std.f64.round(to.y * s.k).to_f32(),
+                        w: std.f64.round(to.w * s.k).to_f32(), h: std.f64.round(to.h * s.k).to_f32(),
+                    }]
+                    let _ = stickshape_app.sdl.Sdl.draw(s.renderer, t, .None, .Some(area))
+                }
+            }
+            .Clip { to } => {
+                if to is .Some(r) {
+                    let area: [stickshape_app.sdl.Rect; 1] = [stickshape_app.sdl.Rect {
+                        x: (r.x * s.k).to_i32(), y: (r.y * s.k).to_i32(), w: (r.w * s.k).to_i32(), h: (r.h * s.k).to_i32(),
+                    }]
+                    let _ = stickshape_app.sdl.Sdl.clip(s.renderer, .Some(area))
+                } else { let _ = stickshape_app.sdl.Sdl.clip(s.renderer, .None) }
+            }
+        }
+    }
+}
+
+/// Adds one event to `i`. Gives whether to stop collecting, so that a press and its release are
+/// never seen in the same frame.
+priv fn take(e: stickshape_app.sdl.Event, mut i: stickshape_app.ui.Input, scale: f64) -> bool needs { stickshape_app.sdl.Sdl } {
+    if e.kind == stickshape_app.sdl.MOUSE_MOTION || e.kind == stickshape_app.sdl.MOUSE_DOWN || e.kind == stickshape_app.sdl.MOUSE_UP {
+        i.x = std.f32.from_bits(e.b).to_f64() * scale
+        i.y = std.f32.from_bits(e.c).to_f64() * scale
+    }
+    let button = e.a & 255
+    if e.kind == stickshape_app.sdl.MOUSE_DOWN {
+        if button == 1 { i.pressed = true; i.down = true }
+        if button == 3 { i.right = true }
+        return true
+    }
+    if e.kind == stickshape_app.sdl.MOUSE_UP {
+        if button == 1 { i.released = true; i.down = false }
+        return true
+    }
+    if e.kind == stickshape_app.sdl.MOUSE_WHEEL { i.wheel = i.wheel + std.f32.from_bits(e.b).to_f64() }
+    if e.kind == stickshape_app.sdl.TEXT_INPUT {
+        let to: Vec<u8> = []
+        for _ in 0..64u64 { to.push(0) }
+        let n = stickshape_app.sdl.Sdl.copy_text(mut to, e.a.to_u64() | (e.b.to_u64() << 32), 64)
+        let text = std.bytes.Bytes.new()
+        for k in 0..(if n < 63 { n } else { 63 }) { text.push_byte(to[k]) }
+        i.text = "${i.text}${text.to_str() ?? ""}"
+    }
+    if e.kind == stickshape_app.sdl.KEY_DOWN {
+        let shift = (e.c & 3) != 0
+        let ctrl = (e.c & 0xC0) != 0
+        let key: Option<stickshape_app.ui.Key> = match e.b {
+            9 => .Some(if shift { .BackTab } else { .Tab }),
+            13 | 0x40000058 => .Some(.Enter),
+            27 => .Some(.Escape),
+            8 => .Some(.Backspace),
+            0x4000004F => .Some(.Right),
+            0x40000050 => .Some(.Left),
+            0x40000051 => .Some(.Down),
+            0x40000052 => .Some(.Up),
+            122 => if ctrl { .Some(.Undo) } else { .None },
+            _ => .None,
+        }
+        if key is .Some(k) { i.keys.push(k); return true }
+    }
+    false
+}
+
+/// Test steps, one a line: `move X Y`, `down`, `up`, `click X Y`, `right X Y`, `wheel N`,
+/// `key tab|enter|escape|backspace|left|right|up|down|undo`, `type TEXT`, `wait MS`, `size W H`,
+/// `shot FILE`.
+priv struct Script { lines: Vec<str>, at: u64 = 0, until: u64 = 0, shot: str = "", w: i32 = 0, h: i32 = 0 }
+
+priv fn Script.step(mut s: Script, mut i: stickshape_app.ui.Input, t_ms: u64) -> bool {
+    if t_ms < s.until { return true }
+    if s.at >= s.lines.len() { return false }
+    let words = s.lines[s.at].trim().split(" ")
+    s.at = s.at + 1
+    let what = words[0].clone()
+    if words.len() > 2 && (what == "move" || what == "click" || what == "right") {
+        i.x = std.num.parse_f64(words[1]) ?? 0.0
+        i.y = std.num.parse_f64(words[2]) ?? 0.0
+    }
+    if what == "down" || what == "click" { i.pressed = true; i.down = true }
+    if what == "click" { let _ = try s.lines.insert(s.at, "up") }
+    if what == "up" { i.released = true; i.down = false }
+    if what == "right" { i.right = true }
+    if what == "wheel" { i.wheel = std.num.parse_f64(words[1]) ?? 0.0 }
+    if what == "type" { i.text = s.lines[s.at - 1][5..s.lines[s.at - 1].len()].clone() }
+    if what == "wait" { s.until = t_ms + (std.num.parse_u64(words[1]) ?? 0) }
+    if what == "size" && words.len() > 2 {
+        s.w = (std.num.parse_u64(words[1]) ?? 1040).to_i32()
+        s.h = (std.num.parse_u64(words[2]) ?? 640).to_i32()
+    }
+    if what == "shot" { s.shot = words[1].clone() }
+    if what == "key" {
+        i.keys.push(match words[1] {
+            "tab" => .Tab, "enter" => .Enter, "escape" => .Escape, "backspace" => .Backspace, "left" => .Left,
+            "right" => .Right, "up" => .Up, "down" => .Down, _ => .Undo,
+        })
+    }
+    true
+}
+
+priv fn save_shot(r: stickshape_app.sdl.Renderer, path: str) needs { stickshape_app.sdl.Sdl } {
+    let .Some(picture) = stickshape_app.sdl.Sdl.read(r, .None) else { return }
+    let _ = stickshape_app.sdl.Sdl.save_png(picture, stickshape_app.sdl.c_text(path))
+    stickshape_app.sdl.Sdl.destroy_surface(picture)
+}
+
+priv fn connect(mut line: Option<stickshape.link.Client>, path: str) -> bool needs { std.sys.Net, std.sys.Unix } {
+    match move line {
+        .Some(client) => client.close(),
+        .None => {}
+    }
+    match (try stickshape.link.Client.open(path)) {
+        .Ok(client) => { line = .Some(move client); true }
+        .Err(_) => { line = .None; false }
+    }
+}
+
+priv fn ask(mut line: Option<stickshape.link.Client>, text: str) -> Option<str> needs { std.sys.Net } {
+    match move line {
+        .Some(client) => {
+            let answer = client.ask(text)
+            if answer.is_some() { line = .Some(move client) } else { client.close(); line = .None }
+            answer
+        }
+        .None => { line = .None; .None }
+    }
+}
+
+priv fn run(path: str, steps: Option<Vec<str>>) -> u8
+    needs { stickshape_app.sdl.Sdl, stickshape_app.sdl.Ttf, std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Stdio }
+{
+    let .Some(screen) = Screen.open() else {
+        std.sys.Stdio.eprintln("can't open a window")
+        return 1
+    }
+    let a = stickshape_app.app.App { settings: stickshape.settings.Settings.default() }
+    let scripted = steps.is_some()
+    let script = Script { lines: steps.clone().unwrap_or([]) }
+    let line: Option<stickshape.link.Client> = .None
+    let tried: u64 = 0
+    let sent: u64 = 0
+    let known: u64 = 0
+    let loaded = false
+    let draw: u64 = 3
+    let drawn: u64 = 0
+    let shown: [i32; 8] = [0; 8]
+    let typing = false
+    let open = true
+    while open {
+        let t_ms = std.perf.now_ns() / 1000000
+        screen.rescale()
+        let scale = stickshape_app.sdl.Sdl.density(screen.window).to_f64() / screen.k
+        a.ui.input.settle()
+        let e = stickshape_app.sdl.Event {}
+        while stickshape_app.sdl.Sdl.poll(mut e) {
+            draw = std.num.max(draw, 3)
+            if e.kind == stickshape_app.sdl.QUIT { open = false }
+            if take(e, mut a.ui.input, scale) { break }
+        }
+        if scripted {
+            draw = 3
+            if !script.step(mut a.ui.input, t_ms) { open = false }
+            if script.w > 0 { let _ = stickshape_app.sdl.Sdl.resize(screen.window, script.w, script.h); script.w = 0 }
+        }
+
+        if line.is_none() && (tried == 0 || t_ms > tried + 1000) {
+            tried = t_ms
+            if connect(mut line, path) {
+                known = 0
+                // Until the real settings have been read, what is on screen are only defaults.
+                if !loaded { a.unsent = false }
+            }
+        }
+        let mine = false
+        if a.unsent && line.is_some() && t_ms >= sent + 30 {
+            a.unsent = false
+            sent = t_ms
+            let _ = ask(mut line, "set ${std.json.encode<stickshape.settings.Settings>(a.settings)}")
+            mine = true
+        }
+        let now = stickshape.link.read_now(ask(mut line, "live") ?? "") ?? stickshape.link.Now {}
+        let up = line.is_some()
+        if mine { known = now.saved }
+        if up != a.linked_up { a.linked_up = up; draw = 3 }
+        if up && now.saved != known && !a.unsent {
+            if (try std.json.decode<stickshape.settings.Settings>(ask(mut line, "get") ?? "")) is .Ok(s) {
+                if s.profiles.len() > 0 { a.load(s); a.past.clear(); loaded = true; draw = 3 }
+            }
+            known = now.saved
+        }
+        if now.timed != a.now.timed || now.active != a.now.active || now.connected != a.now.connected { draw = 3 }
+        let second = t_ms / 1000 != (t_ms - 8) / 1000
+        a.hear(now, t_ms)
+        if second || a.timed_until > t_ms { draw = std.num.max(draw, 3) }
+        let stirred = a.stirred(shown)
+        if stirred == 2 || (stirred == 1 && t_ms >= drawn + 100) || !a.settled() { draw = std.num.max(draw, 1) }
+
+        if (stickshape_app.sdl.Sdl.window_flags(screen.window) & (stickshape_app.sdl.MINIMIZED | stickshape_app.sdl.OCCLUDED)) != 0 && !scripted {
+            stickshape_app.sdl.Sdl.delay(100)
+            continue
+        }
+        if draw == 0 { stickshape_app.sdl.Sdl.delay(FRAME_MS.to_u32()); continue }
+        draw = draw - 1
+        drawn = t_ms
+        shown = a.now.sticks
+
+        let pw: i32 = 0
+        let ph: i32 = 0
+        let _ = stickshape_app.sdl.Sdl.output_size(screen.renderer, mut pw, mut ph)
+        let w = pw.to_f64() / screen.k
+        let h = ph.to_f64() / screen.k
+        let had_menu = a.ui.menu.is_some()
+        let scene = a.frame(screen.k, w, h, t_ms)
+        if !had_menu && a.ui.menu is .Some(m) {
+            if m.id == "game" { a.games = stickshape_app.games.running(); a.offer_games() }
+        }
+        let wants = !a.ui.typing.is_empty() || !a.ui.focus.is_empty()
+        if wants != typing {
+            typing = wants
+            let _ = if wants { stickshape_app.sdl.Sdl.start_text(screen.window) } else { stickshape_app.sdl.Sdl.stop_text(screen.window) }
+        }
+        screen.repaint(scene)
+        screen.show(a.ui.p)
+        if !script.shot.is_empty() { save_shot(screen.renderer, script.shot); script.shot = "" }
+        let _ = stickshape_app.sdl.Sdl.present(screen.renderer)
+        let spent = std.perf.now_ns() / 1000000 - t_ms
+        if spent < FRAME_MS { stickshape_app.sdl.Sdl.delay((FRAME_MS - spent).to_u32()) }
+    }
+    if a.unsent && loaded { let _ = ask(mut line, "set ${std.json.encode<stickshape.settings.Settings>(a.settings)}") }
+    match move line {
+        .Some(client) => client.close(),
+        .None => {}
+    }
+    stickshape_app.sdl.Sdl.quit()
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, stickshape_app.sdl.Sdl, stickshape_app.sdl.Ttf } {
+        let home = std.sys.Env.var("HOME") ?? "."
+        let settings = "$home/.config/stickshape/settings.json"
+        let steps: Option<Vec<str>> = .None
+        let args = std.os.args()
+        let i: u64 = 0
+        while i < args.len() {
+            if i + 1 < args.len() && args[i] == "--settings" {
+                settings = args[i + 1].clone()
+            } else if i + 1 < args.len() && args[i] == "--script" {
+                let lines: Vec<str> = []
+                for l in (std.sys.Fs.read_text(args[i + 1]) ?? "").lines() { if !l.trim().is_empty() { lines.push(l.clone()) } }
+                steps = .Some(lines)
+            } else {
+                std.sys.Stdio.eprintln(HELP)
+                return 2
+            }
+            i = i + 2
+        }
+        run(stickshape.link.socket_path(settings), steps)
+    }
+}

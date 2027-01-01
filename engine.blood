@@ -1,0 +1,422 @@
+/// Stick shaping: pure maths, no devices. Positions are -1..1 on each axis, with y pointing down
+/// as Linux reports it. The layers run in this order:
+///   range -> center deadzone -> cross or X deadzone -> outer edges -> diagonal angle
+///   -> response curve -> outer shape -> sensitivity, invert, max output
+/// `Fix` comes before all of them and belongs to the controller, not to a profile.
+/// The outer shape comes last so that a held direction still reaches the edge at full tilt.
+///
+/// The square, hybrid, edge width and smoothing formulas reproduce numbers read off the screen in
+/// HybriDynamiX's own videos; `engine_tests.blood` has them.
+namespace stickshape.engine
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Outer {
+    Raw,
+    Circle,
+    /// Full diagonals reach both corners.
+    Square,
+    /// Straight top and bottom edges, and a circle everywhere else.
+    Hybrid,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Center { None, Circle, Square }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Axial {
+    None,
+    Cross,
+    /// Holds the stick on the exact diagonals.
+    X,
+}
+
+pub const CURVE_POINTS: u64 = 6
+
+/// How far the stick output reaches for each tilt: a smooth line from (0, `start`) through `n`
+/// points to (1, 1). It never goes down, so pushing further never gives less.
+@derive(Copy, Eq, Show)
+pub struct Curve {
+    n: u64 = 0,
+    x: [f64; 6] = [0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0],
+    y: [f64; 6] = [0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0],
+    start: f64 = 0.0,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Stick {
+    outer: Outer = .Circle,
+    /// Square: stretch the whole diagonal. Off, the stick is untouched until it reaches the rim.
+    classic: bool = false,
+    /// Hybrid: how far left and right the straight top and bottom edges run.
+    edge: f64 = 1.0,
+    center: Center = .Circle,
+    center_size: f64 = 0.05,
+    axial: Axial = .None,
+    axial_size: f64 = 0.05,
+    /// How gently movement fades in on the way out of the center, cross and X deadzones. The fade
+    /// is inside the deadzone, so past it the stick is always exact. 0 is a clean step.
+    center_smooth: f64 = 0.0,
+    /// How wide the area is, at full tilt, that keeps the stick exactly horizontal (`edge_x`) or
+    /// exactly vertical (`edge_up`, `edge_down`). Each narrows to nothing at the middle.
+    edge_x: f64 = 0.0,
+    edge_up: f64 = 0.0,
+    edge_down: f64 = 0.0,
+    edge_smooth: f64 = 0.0,
+    /// Pressing `timed_button` swaps in these widths for `timed_ms`. A width of 0 keeps the normal one.
+    timed: bool = false,
+    timed_button: u16 = 304,
+    timed_ms: u32 = 150,
+    timed_x: f64 = 0.5,
+    timed_up: f64 = 0.0,
+    timed_down: f64 = 0.0,
+    /// Turns the diagonals so that a thumb at 45 degrees gives `diag_angle`, measured from straight
+    /// up or down. `diag` is how far in from the rim this reaches: 0 is off, 1 is the whole stick.
+    diag: f64 = 0.0,
+    diag_angle: f64 = 40.0,
+    /// The tilt that counts as full. Lower it when a worn stick can't reach the rim.
+    range: f64 = 1.0,
+    max_output: f64 = 1.0,
+    sens_x: f64 = 1.0,
+    sens_y: f64 = 1.0,
+    invert_x: bool = false,
+    invert_y: bool = false,
+    curve: Curve = Curve {},
+}
+
+pub const RIM_PARTS: u64 = 32
+
+@derive(Copy, Eq, Show)
+pub struct Fix {
+    rest_x: f64 = 0.0,
+    rest_y: f64 = 0.0,
+    measured: bool = false,
+    /// The furthest the stick gets from its resting point, every 11.25 degrees from the right,
+    /// going round by way of down.
+    rim: [f64; 32] = [1.0f64; 32],
+}
+
+@derive(Copy, Eq, Show)
+pub struct Vec2 { x: f64, y: f64 }
+
+priv const HALF_SQRT2: f64 = 0.7071067811865476
+priv const DEGREE: f64 = 0.017453292519943295
+/// Tilt that counts as touching the rim. One step of a real stick is 0.008, so asking for exactly
+/// 1 would flicker.
+priv const RIM: f64 = 0.995
+/// The widest outer edge. Past 0.7 the areas would run into each other.
+priv const MAX_EDGE: f64 = 0.5
+
+priv fn bound(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if std.f64.is_finite(v) { std.f64.clamp(v, lo, hi) } else { fallback }
+}
+
+/// The buttons that can start the timed edges, as the PlayStation driver numbers them.
+priv fn can_trigger(code: u16) -> bool { (code >= 304 && code <= 318) && code != 306 && code != 309 }
+
+pub fn Stick.clean(s: Stick) -> Stick {
+    Stick {
+        edge: bound(s.edge, 0.0, 1.0, 1.0),
+        center_size: bound(s.center_size, 0.0, 0.9, 0.05),
+        axial_size: bound(s.axial_size, 0.0, 0.9, 0.05),
+        center_smooth: bound(s.center_smooth, 0.0, 1.0, 0.0),
+        edge_x: bound(s.edge_x, 0.0, MAX_EDGE, 0.0),
+        edge_up: bound(s.edge_up, 0.0, MAX_EDGE, 0.0),
+        edge_down: bound(s.edge_down, 0.0, MAX_EDGE, 0.0),
+        edge_smooth: bound(s.edge_smooth, 0.0, 1.0, 0.0),
+        timed_button: if can_trigger(s.timed_button) { s.timed_button } else { 304 },
+        timed_ms: if s.timed_ms < 10 { 10 } else if s.timed_ms > 2000 { 2000 } else { s.timed_ms },
+        timed_x: bound(s.timed_x, 0.0, MAX_EDGE, 0.0),
+        timed_up: bound(s.timed_up, 0.0, MAX_EDGE, 0.0),
+        timed_down: bound(s.timed_down, 0.0, MAX_EDGE, 0.0),
+        diag: bound(s.diag, 0.0, 1.0, 0.0),
+        diag_angle: bound(s.diag_angle, 35.0, 55.0, 45.0),
+        range: bound(s.range, 0.5, 1.0, 1.0),
+        max_output: bound(s.max_output, 0.1, 1.0, 1.0),
+        sens_x: bound(s.sens_x, 0.0, 2.0, 1.0),
+        sens_y: bound(s.sens_y, 0.0, 2.0, 1.0),
+        curve: s.curve.clean(),
+        ..s
+    }
+}
+
+pub fn Stick.off() -> Stick { Stick { outer: .Raw, center: .None } }
+
+pub fn Stick.while_timed(s: Stick) -> Stick {
+    Stick {
+        edge_x: if s.timed_x > 0.0 { s.timed_x } else { s.edge_x },
+        edge_up: if s.timed_up > 0.0 { s.timed_up } else { s.edge_up },
+        edge_down: if s.timed_down > 0.0 { s.timed_down } else { s.edge_down },
+        ..s
+    }
+}
+
+pub fn Stick.unheld(s: Stick) -> Stick {
+    Stick { center: .None, axial: .None, edge_x: 0.0, edge_up: 0.0, edge_down: 0.0, ..s }
+}
+
+/// Points in order from left to right, never going down. Points without room are dropped.
+pub fn Curve.clean(c: Curve) -> Curve {
+    let out = Curve { start: bound(c.start, 0.0, 0.5, 0.0) }
+    let last_x = 0.0
+    let last_y = out.start
+    for i in 0..(if c.n < CURVE_POINTS { c.n } else { CURVE_POINTS }) {
+        let x = std.f64.max(bound(c.x[i], 0.0, 1.0, 0.0), last_x + 0.02)
+        if x > 0.98 { break }
+        let y = std.f64.max(bound(c.y[i], 0.0, 1.0, x), last_y)
+        out.x[out.n] = x
+        out.y[out.n] = y
+        out.n = out.n + 1
+        last_x = x
+        last_y = y
+    }
+    out
+}
+
+pub fn Curve.is_straight(c: Curve) -> bool { c.n == 0 && c.start == 0.0 }
+
+priv fn Curve.knot(c: Curve, i: u64) -> Vec2 {
+    if i == 0 { Vec2 { x: 0.0, y: c.start } } else if i > c.n { Vec2 { x: 1.0, y: 1.0 } } else { Vec2 { x: c.x[i - 1], y: c.y[i - 1] } }
+}
+
+priv fn Curve.rise(c: Curve, i: u64) -> f64 {
+    let a = c.knot(i)
+    let b = c.knot(i + 1)
+    (b.y - a.y) / (b.x - a.x)
+}
+
+/// The slope at knot `i`. Averaging the two sides this way keeps the line from overshooting.
+priv fn Curve.slope(c: Curve, i: u64) -> f64 {
+    let last = c.n + 1
+    if c.n == 0 { return c.rise(0) }
+    if i == 0 || i == last {
+        let near = c.rise(if i == 0 { 0 } else { last - 1 })
+        let inner = c.slope(if i == 0 { 1 } else { last - 1 })
+        return std.f64.clamp(1.5 * near - 0.5 * inner, 0.0, 3.0 * near)
+    }
+    let a = c.rise(i - 1)
+    let b = c.rise(i)
+    if a <= 0.0 || b <= 0.0 { return 0.0 }
+    let wa = c.knot(i).x - c.knot(i - 1).x
+    let wb = c.knot(i + 1).x - c.knot(i).x
+    3.0 * (wa + wb) / ((2.0 * wb + wa) / a + (wb + 2.0 * wa) / b)
+}
+
+pub fn Curve.at(c: Curve, t: f64) -> f64 {
+    if c.is_straight() || t >= 1.0 { return t }
+    let i: u64 = 0
+    while i < c.n && t >= c.x[i] { i = i + 1 }
+    let a = c.knot(i)
+    let b = c.knot(i + 1)
+    let w = b.x - a.x
+    let u = std.f64.max(t - a.x, 0.0) / w
+    let v = 1.0 - u
+    let y = a.y * v * v * (1.0 + 2.0 * u) + b.y * u * u * (3.0 - 2.0 * u) + w * u * v * (c.slope(i) * v - c.slope(i + 1) * u)
+    std.f64.clamp(y, a.y, b.y)
+}
+
+priv fn Fix.rim_at(f: Fix, x: f64, y: f64) -> f64 {
+    let turn = std.f64.atan2(y, x) / 6.283185307179586
+    let part = (if turn < 0.0 { turn + 1.0 } else { turn }) * RIM_PARTS.to_f64()
+    let i = std.f64.floor(part)
+    let k = i.to_u64()
+    let t = part - i
+    f.rim[k % RIM_PARTS] * (1.0 - t) + f.rim[(k + 1) % RIM_PARTS] * t
+}
+
+pub fn Fix.apply(f: Fix, x: f64, y: f64) -> Vec2 {
+    if !f.measured { return Vec2 { x: untrim(x, f.rest_x), y: untrim(y, f.rest_y) } }
+    let dx = x - f.rest_x
+    let dy = y - f.rest_y
+    let rim = f.rim_at(dx, dy)
+    Vec2 { x: dx / rim, y: dy / rim }
+}
+
+pub fn Fix.clean(f: Fix) -> Fix {
+    let out = Fix { rest_x: bound(f.rest_x, -0.3, 0.3, 0.0), rest_y: bound(f.rest_y, -0.3, 0.3, 0.0), measured: f.measured }
+    for i in 0..RIM_PARTS { out.rim[i] = bound(f.rim[i], 0.5, 1.5, 1.0) }
+    out
+}
+
+/// How much of a movement of size `v` gets through a deadzone of size `dead`: all of it outside,
+/// none deep inside, and a smooth rise over the last `fade` before the edge.
+priv fn pass(v: f64, dead: f64, fade: f64) -> f64 {
+    if v >= dead { return 1.0 }
+    if fade <= 0.0 { return 0.0 }
+    let t = std.f64.clamp((v - (dead - fade)) / fade, 0.0, 1.0)
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+/// Center smoothing covers a set distance, up to the whole deadzone. The curve was fitted to
+/// readings at 20, 33, 34 and 59 percent.
+priv fn center_fade(smooth: f64, dead: f64) -> f64 {
+    if smooth <= 0.0 { return 0.0 }
+    std.f64.min(0.1765 * std.f64.pow(smooth, 0.625), dead)
+}
+
+priv fn untrim(v: f64, trim: f64) -> f64 {
+    let d = v - trim
+    if d >= 0.0 { d / (1.0 - trim) } else { d / (1.0 + trim) }
+}
+
+priv fn smoothstep(t: f64) -> f64 {
+    let u = std.f64.clamp(t, 0.0, 1.0)
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Turns (`x`, `y`) toward the chosen diagonal angle without changing how far it reaches.
+///
+/// The turn is even near the diagonals and fades to nothing at the straight directions, so pushing
+/// straight stays straight. The fade is gentle enough that two thumb angles never swap places.
+priv fn turn(s: Stick, x: f64, y: f64, tilt: f64) -> Vec2 {
+    let reach = std.f64.sqrt(x * x + y * y)
+    if s.diag <= 0.0 || reach <= 0.0 { return Vec2 { x, y } }
+    let depth = smoothstep((tilt - (1.0 - s.diag)) / std.f64.min(s.diag, 0.1))
+    let angle = std.f64.atan2(std.f64.abs(x), std.f64.abs(y)) / DEGREE
+    let near = 1.0 - smoothstep((std.f64.abs(angle - 45.0) - 10.0) / 35.0)
+    let to = (angle + (s.diag_angle - 45.0) * near * depth) * DEGREE
+    let nx = reach * std.f64.sin(to)
+    let ny = reach * std.f64.cos(to)
+    Vec2 { x: if x == 0.0 { 0.0 } else if x < 0.0 { 0.0 - nx } else { nx }, y: if y == 0.0 { 0.0 } else if y < 0.0 { 0.0 - ny } else { ny } }
+}
+
+/// Puts a stick at (`x`, `y`) onto the outer shape. `at_rim` says the thumb is at full tilt.
+priv fn shape(s: Stick, x: f64, y: f64, at_rim: bool) -> Vec2 {
+    let reach = std.f64.sqrt(x * x + y * y)
+    if s.outer == .Raw || reach <= 0.0 { return Vec2 { x, y } }
+    let ax = std.f64.abs(x)
+    let ay = std.f64.abs(y)
+    let widest = std.f64.max(ax, ay)
+    let circle = if at_rim { 1.0 / reach } else { 1.0 }
+    let grow: f64 = match s.outer {
+        .Raw | .Circle => circle,
+        .Square => if at_rim { 1.0 / widest } else if s.classic { reach / widest } else { 1.0 },
+        .Hybrid => if at_rim && ay >= ax && ax <= s.edge * ay { 1.0 / ay } else { circle },
+    }
+    Vec2 { x: x * grow, y: y * grow }
+}
+
+/// A stick position after the deadzones and outer edges, and how much of each of its two directions
+/// they hold back, from 0 to 1. The directions are x and y, or the diagonals for an X deadzone.
+@derive(Copy)
+pub struct Gated { x: f64, y: f64, held_a: f64, held_b: f64 }
+
+priv fn Stick.gate(s: Stick, px: f64, py: f64) -> Gated {
+    let reach = std.f64.sqrt(px * px + py * py)
+    let ax = std.f64.abs(px)
+    let ay = std.f64.abs(py)
+    let center: f64 = match s.center {
+        .None => 1.0,
+        .Circle => pass(reach, s.center_size, center_fade(s.center_smooth, s.center_size)),
+        .Square => pass(std.f64.max(ax, ay), s.center_size, center_fade(s.center_smooth, s.center_size)),
+    }
+    let ox = px * center
+    let oy = py * center
+    let a = center
+    let b = center
+
+    let fade = center_fade(s.center_smooth, s.axial_size)
+    match s.axial {
+        .None => {}
+        .Cross => {
+            let gx = pass(ax, s.axial_size, fade)
+            let gy = pass(ay, s.axial_size, fade)
+            ox = ox * gx
+            oy = oy * gy
+            a = a * gx
+            b = b * gy
+        }
+        .X => {
+            let u = (ox + oy) * HALF_SQRT2
+            let v = (oy - ox) * HALF_SQRT2
+            let gu = pass(std.f64.abs(u), s.axial_size, fade)
+            let gv = pass(std.f64.abs(v), s.axial_size, fade)
+            u = u * gu
+            v = v * gv
+            ox = (u - v) * HALF_SQRT2
+            oy = (u + v) * HALF_SQRT2
+            a = a * gu
+            b = b * gv
+        }
+    }
+
+    let tilt = std.f64.min(reach, 1.0)
+    if ax >= ay {
+        let dead = s.edge_x * tilt
+        let g = pass(ay, dead, dead * s.edge_smooth)
+        oy = oy * g
+        b = b * g
+    } else {
+        let dead = (if py < 0.0 { s.edge_up } else { s.edge_down }) * tilt
+        let g = pass(ax, dead, dead * s.edge_smooth)
+        ox = ox * g
+        a = a * g
+    }
+    Gated { x: ox, y: oy, held_a: 1.0 - a, held_b: 1.0 - b }
+}
+
+pub fn Stick.gated(s: Stick, x: f64, y: f64) -> Gated { s.gate(x / s.range, y / s.range) }
+
+pub fn Stick.apply(s: Stick, x: f64, y: f64) -> Vec2 {
+    let px = x / s.range
+    let py = y / s.range
+    let reach = std.f64.sqrt(px * px + py * py)
+    let g = s.gate(px, py)
+    let turned = turn(s, g.x, g.y, std.f64.min(reach, 1.0))
+    let at_rim = reach >= RIM
+    if !at_rim && !s.curve.is_straight() {
+        let from = std.f64.sqrt(turned.x * turned.x + turned.y * turned.y)
+        if from > 0.0 {
+            let grow = s.curve.at(from) / from
+            turned = Vec2 { x: turned.x * grow, y: turned.y * grow }
+        }
+    }
+    let o = shape(s, turned.x, turned.y, at_rim)
+    let fx = s.sens_x * (if s.invert_x { -1.0 } else { 1.0 })
+    let fy = s.sens_y * (if s.invert_y { -1.0 } else { 1.0 })
+    Vec2 {
+        x: std.f64.clamp(o.x * fx, -1.0, 1.0) * s.max_output,
+        y: std.f64.clamp(o.y * fy, -1.0, 1.0) * s.max_output,
+    }
+}
+
+// Fixed-size lists have no JSON form of their own, so these two are saved with ordinary ones.
+@derive(std.Json)
+priv struct SavedCurve { x: Vec<f64> = [], y: Vec<f64> = [], start: f64 = 0.0 }
+@derive(std.Json)
+priv struct SavedFix { rest_x: f64 = 0.0, rest_y: f64 = 0.0, rim: Vec<f64> = [] }
+
+impl std.Json for Curve {
+    fn to_json(c: Self, mut out: [u8], mut at: u64) {
+        let s = SavedCurve { start: c.start }
+        for i in 0..c.n { s.x.push(c.x[i]); s.y.push(c.y[i]) }
+        std.Json.to_json(s, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Curve fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Curve fails { std.json.Bad } {
+        let s: SavedCurve = std.Json.from_json_at(bytes, mut at, depth)?
+        let c = Curve { start: s.start }
+        while c.n < CURVE_POINTS && c.n < s.x.len() && c.n < s.y.len() {
+            c.x[c.n] = s.x[c.n]
+            c.y[c.n] = s.y[c.n]
+            c.n = c.n + 1
+        }
+        c
+    }
+    fn absent() -> Curve fails { std.json.Bad } { Curve {} }
+}
+
+impl std.Json for Fix {
+    fn to_json(f: Self, mut out: [u8], mut at: u64) {
+        let s = SavedFix { rest_x: f.rest_x, rest_y: f.rest_y }
+        if f.measured { for r in f.rim { s.rim.push(r) } }
+        std.Json.to_json(s, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Fix fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Fix fails { std.json.Bad } {
+        let s: SavedFix = std.Json.from_json_at(bytes, mut at, depth)?
+        let f = Fix { rest_x: s.rest_x, rest_y: s.rest_y, measured: s.rim.len() == RIM_PARTS }
+        if f.measured { for i in 0..RIM_PARTS { f.rim[i] = s.rim[i] } }
+        f
+    }
+    fn absent() -> Fix fails { std.json.Bad } { Fix {} }
+}

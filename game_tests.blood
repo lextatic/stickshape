@@ -1,0 +1,19 @@
+namespace stickshape.game
+
+test "a game is found by its process name, and only by that" {
+    provide { std.sys.MemFs } {
+        for p in ["12", "340", "self"] { std.sys.Fs.make_dir_all("/proc/$p")? }
+        std.sys.write_text("/proc/12/comm", "steam\n")?
+        std.sys.write_text("/proc/self/comm", "RocketLeague.ex\n")?
+        let seen = Seen.new()
+        assert find(["other", ROCKET_LEAGUE], mut seen).is_none() && find([], mut seen).is_none()
+        std.sys.write_text("/proc/340/comm", "RocketLeague.ex\n")?
+        assert find(["other", ROCKET_LEAGUE], mut seen).unwrap_or(("", "")) == ("340", ROCKET_LEAGUE)
+        for _ in 0..20u64 { assert find(["late"], mut seen).is_none() }
+        std.sys.write_text("/proc/340/comm", "late\n")?
+        assert find(["late"], mut seen).is_some()
+        for _ in 0..20u64 { let _ = find(["other"], mut seen) }
+        std.sys.write_text("/proc/12/comm", "other\n")?
+        assert find(["other"], mut seen).is_none()
+    }
+}
