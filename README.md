@@ -85,5 +85,3 @@ Stickshape is written in [Blood](https://github.com/anomalyco/blood).
 ## License
 
 [MIT](LICENSE). The built programs contain parts of Blood's standard library; see [licenses](licenses).
-
-Stickshape isn't connected to Sony, Microsoft, Valve, Psyonix or HybriDynamiX.
